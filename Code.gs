@@ -361,6 +361,349 @@ function getActiveUserInfo_() {
   return info;
 }
 
+/* ============================ TELEGRAM ============================ */
+
+function tgGetToken_() {
+  try {
+    return String(PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN') || '').trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+function tgEscape_(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function tgNormalizeUsername_(v) {
+  return String(v || '').trim().replace(/^@+/, '').toLowerCase();
+}
+
+function tgLoadChatMap_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty('TELEGRAM_CHAT_MAP') || '{}';
+    const obj = JSON.parse(raw);
+    return (obj && typeof obj === 'object') ? obj : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function tgSaveChatMap_(map) {
+  try {
+    PropertiesService.getScriptProperties().setProperty('TELEGRAM_CHAT_MAP', JSON.stringify(map || {}));
+  } catch (e) {}
+}
+
+function tgRefreshChatMapFromUpdates_() {
+  const token = tgGetToken_();
+  const map = tgLoadChatMap_();
+  if (!token) return map;
+  let offset = 0;
+  try {
+    offset = Number(PropertiesService.getScriptProperties().getProperty('TELEGRAM_UPDATE_OFFSET') || 0) || 0;
+  } catch (e) {}
+  try {
+    const url = 'https://api.telegram.org/bot' + token + '/getUpdates?timeout=0&limit=100' + (offset ? '&offset=' + offset : '');
+    const res = UrlFetchApp.fetch(url, {muteHttpExceptions: true});
+    if (res.getResponseCode() !== 200) {
+      Logger.log('Telegram getUpdates ' + res.getResponseCode() + ': ' + res.getContentText());
+      return map;
+    }
+    const data = JSON.parse(res.getContentText() || '{}');
+    const updates = Array.isArray(data.result) ? data.result : [];
+    let maxId = offset ? offset - 1 : 0;
+    updates.forEach(function(u) {
+      if (u && u.update_id) maxId = Math.max(maxId, Number(u.update_id));
+      const msg = u && (u.message || u.edited_message || (u.callback_query && u.callback_query.message));
+      if (!msg) return;
+      const from = msg.from || {};
+      const chat = msg.chat || {};
+      const uname = tgNormalizeUsername_(from.username || chat.username);
+      const chatId = chat.id != null ? String(chat.id) : '';
+      if (uname && chatId) map[uname] = chatId;
+    });
+    if (updates.length) tgSaveChatMap_(map);
+    if (updates.length && maxId >= 0) {
+      try {
+        PropertiesService.getScriptProperties().setProperty('TELEGRAM_UPDATE_OFFSET', String(maxId + 1));
+      } catch (e) {}
+    }
+  } catch (e) {
+    Logger.log('Telegram getUpdates error: ' + e);
+  }
+  return map;
+}
+
+function tgResolveChatId_(userId) {
+  const raw = String(userId || '').trim();
+  if (!raw) return '';
+  if (/^-?\d+$/.test(raw)) return raw;
+  const uname = tgNormalizeUsername_(raw);
+  if (!uname) return '';
+  let map = tgLoadChatMap_();
+  if (map[uname]) return String(map[uname]);
+  map = tgRefreshChatMapFromUpdates_();
+  return map[uname] ? String(map[uname]) : '';
+}
+
+function tgChatIdsForInitiator_(initiator, tables) {
+  const k = norm_(initiator);
+  if (!k) return [];
+  const map = (tables && tables.initiatorTelegram) || {};
+  const raw = map[k];
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  const out = [];
+  list.forEach(function(v) {
+    const id = tgResolveChatId_(v);
+    if (id && out.indexOf(id) === -1) out.push(id);
+  });
+  return out;
+}
+
+function tgSendMessageResult_(chatId, text) {
+  const token = tgGetToken_();
+  if (!token || !chatId) return {ok: false, messageId: '', error: 'нет токена или chat_id'};
+  try {
+    const res = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/sendMessage', {
+      method: 'post',
+      payload: {
+        chat_id: String(chatId),
+        text: text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true
+      },
+      muteHttpExceptions: true
+    });
+    const raw = res.getContentText();
+    if (res.getResponseCode() !== 200) {
+      Logger.log('Telegram sendMessage chat_id=' + String(chatId) + ' ' + res.getResponseCode() + ': ' + raw);
+      return {ok: false, messageId: '', error: raw};
+    }
+    let messageId = '';
+    try {
+      const data = JSON.parse(raw || '{}');
+      if (data && data.result && data.result.message_id) messageId = String(data.result.message_id);
+    } catch (e) {}
+    return {ok: true, messageId: messageId, error: ''};
+  } catch (e) {
+    Logger.log('Telegram sendMessage error: ' + e);
+    return {ok: false, messageId: '', error: String(e)};
+  }
+}
+
+function tgSendMessage_(chatId, text) {
+  return tgSendMessageResult_(chatId, text).ok;
+}
+
+function tgNotifyInitiator_(initiator, text, tables) {
+  const name = String(initiator || '').trim();
+  if (!name) return false;
+  const ids = tgChatIdsForInitiator_(name, tables);
+  if (!ids.length) {
+    Logger.log('Telegram: не найден chat_id для инициатора «' + name + '»');
+    return false;
+  }
+  let sent = false;
+  ids.forEach(function(id) {
+    if (tgSendMessage_(id, text)) sent = true;
+    else Logger.log('Telegram: ошибка отправки инициатору «' + name + '» chat_id=' + id);
+  });
+  return sent;
+}
+
+function notifyTeamRow_(ss, row, suppliedVals) {
+  const book = ss || ss_();
+  const sh = book.getSheetByName(SH.TEAM);
+  if (!sh || row < 2) return false;
+  const vals = suppliedVals || sh.getRange(row, 1, 1, 7).getValues()[0];
+  const id = str_(vals[1]);
+  const desc = str_(vals[2]);
+  const qty = num_(vals[3]);
+  const team = str_(vals[4]);
+  const initiator = str_(vals[5]);
+  const comment = str_(vals[6]);
+  if (!initiator || (!id && !desc)) return false;
+  const hash = [id, desc, initiator].join('|');
+  const markerKey = 'TEAM_TG_SENT_' + row;
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty(markerKey) === hash) return false;
+  const lines = [
+    '🚚 <b>Заявка передана в команду</b>',
+    id ? 'Заказ: <b>#' + tgEscape_(id) + '</b>' : '',
+    desc ? 'Описание: ' + tgEscape_(desc) : '',
+    qty ? 'Количество: <b>' + tgEscape_(qty) + ' шт.</b>' : '',
+    team ? 'Команда: ' + tgEscape_(team) : '',
+    comment ? 'Комментарий: ' + tgEscape_(comment) : ''
+  ].filter(Boolean).join('\n');
+  const sent = tgNotifyInitiator_(initiator, lines, {initiatorTelegram: tgGetInitiatorMapCached_(book)});
+  if (sent) props.setProperty(markerKey, hash);
+  return sent;
+}
+
+function notifyTeamFromJournal_(ss, journalRows) {
+  (journalRows || []).forEach(function(jr) {
+    if (!Array.isArray(jr) || jr[3] !== 'receipt_crossdock') return;
+    const m = /!(\d+)$/.exec(String(jr[4] || ''));
+    if (m) notifyTeamRow_(ss, Number(m[1]));
+  });
+}
+
+function tgGetInitiatorMapCached_(ss) {
+  const cache = CacheService.getScriptCache();
+  const cacheKey = 'REF_INITIATOR_TELEGRAM_MAP';
+  try {
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch (e) {}
+  const map = {};
+  try {
+    const sh = (ss || ss_()).getSheetByName(SH.REF);
+    const last = sh ? sh.getLastRow() : 0;
+    if (last >= 2) {
+      const vals = sh.getRange(2, 4, last - 1, 2).getValues();
+      vals.forEach(function(r) {
+        const init = str_(r[0]);
+        const tg = str_(r[1]);
+        if (!init || !tg) return;
+        const k = norm_(init);
+        if (!map[k]) map[k] = [];
+        if (map[k].indexOf(tg) === -1) map[k].push(tg);
+      });
+    }
+  } catch (e) {
+    Logger.log('tg initiator map read error: ' + e);
+  }
+  try { cache.put(cacheKey, JSON.stringify(map), 300); } catch (e) {}
+  return map;
+}
+
+function clearTelegramInitiatorCache() {
+  try { CacheService.getScriptCache().remove('REF_INITIATOR_TELEGRAM_MAP'); } catch (e) {}
+}
+
+function deleteTelegramWebhook() {
+  const token = tgGetToken_();
+  if (!token) return;
+  const res = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/deleteWebhook', {
+    method: 'post',
+    muteHttpExceptions: true
+  });
+  Logger.log('deleteWebhook ' + res.getResponseCode() + ': ' + res.getContentText());
+}
+
+/** Обновить карту @username → chat_id из входящих сообщений Telegram через getUpdates. */
+function pollTelegramUpdates() {
+  if (!tgGetToken_()) return;
+  tgRefreshChatMapFromUpdates_();
+}
+
+/** Переключить обновление карты @username → chat_id на периодический опрос (раз в минуту). */
+function installTelegramPollingTrigger() {
+  deleteTelegramWebhook();
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === 'pollTelegramUpdates') ScriptApp.deleteTrigger(t);
+  });
+  const tr = ScriptApp.newTrigger('pollTelegramUpdates')
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+  Logger.log('Polling Telegram установлен: ' + tr.getUniqueId());
+}
+
+function tgLoadReadyRequestsMap_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty('REQ_TG_READY_MAP');
+    if (raw === null) return null;
+    const obj = JSON.parse(raw || '{}');
+    return (obj && typeof obj === 'object') ? obj : {};
+  } catch (e) {
+    return null;
+  }
+}
+
+function tgSaveReadyRequestsMap_(map) {
+  try {
+    PropertiesService.getScriptProperties().setProperty('REQ_TG_READY_MAP', JSON.stringify(map || {}));
+  } catch (e) {}
+}
+
+/** Запомнить текущие строки «Запросы» со статусом «Готово» без отправки сообщений. */
+function initTelegramRequestStatuses() {
+  const sh = ss_().getSheetByName(SH.REQ);
+  if (!sh || sh.getLastRow() < 2) {
+    tgSaveReadyRequestsMap_({});
+    Logger.log('Карта готовых заявок инициализирована: 0');
+    return;
+  }
+  const vals = sh.getRange(2, 1, sh.getLastRow() - 1, 10).getValues();
+  const map = {};
+  for (let i = 0; i < vals.length; i++) {
+    const statusNorm = norm_(String(vals[i][9] || '').trim());
+    if (statusNorm.indexOf('готово') !== -1) map[String(i + 2)] = '1';
+  }
+  tgSaveReadyRequestsMap_(map);
+  Logger.log('Карта готовых заявок инициализирована: ' + Object.keys(map).length);
+}
+
+/**
+ * Проверяет «Запросы!J» и отправляет уведомления только по строкам,
+ * у которых статус сменился на «Готово» с момента прошлой проверки.
+ */
+function checkRequestStatusNotifications(ssArg) {
+  const ss = ssArg || ss_();
+  const sh = ss.getSheetByName(SH.REQ);
+  if (!sh || sh.getLastRow() < 2) return;
+  const vals = sh.getRange(2, 1, sh.getLastRow() - 1, 10).getValues();
+  const oldMap = tgLoadReadyRequestsMap_();
+  const newMap = {};
+  const jobs = [];
+  for (let i = 0; i < vals.length; i++) {
+    const r = vals[i];
+    const row = i + 2;
+    const statusNorm = norm_(String(r[9] || '').trim());
+    if (statusNorm.indexOf('готово') === -1) continue;
+    newMap[String(row)] = '1';
+    if (oldMap === null) continue;
+    if (oldMap[String(row)]) continue;
+    const initiator = String(r[8] || '').trim();
+    if (!initiator) continue;
+    jobs.push({row: row, vals: r, initiator: initiator});
+  }
+  const oldJson = oldMap === null ? '' : JSON.stringify(oldMap);
+  const newJson = JSON.stringify(newMap);
+  if (oldMap === null || oldJson !== newJson) tgSaveReadyRequestsMap_(newMap);
+  if (oldMap === null || !jobs.length) return;
+  const tables = {initiatorTelegram: tgGetInitiatorMapCached_(ss)};
+  jobs.forEach(function(job) {
+    const rowVals = job.vals;
+    const id = String(rowVals[0] || '').trim();
+    const assembly = String(rowVals[2] || '').trim();
+    const single = String(rowVals[3] || '').trim();
+    const qty = num_(rowVals[4]);
+    const team = String(rowVals[7] || '').trim();
+    const lines = [
+      '✅ <b>Заявка готова</b>',
+      id ? 'Заказ: <b>#' + tgEscape_(id) + '</b>' : '',
+      assembly ? 'Узел: ' + tgEscape_(assembly) : (single ? 'Позиция: ' + tgEscape_(single) : ''),
+      qty ? 'Количество: <b>' + tgEscape_(qty) + ' шт.</b>' : '',
+      team ? 'Команда: ' + tgEscape_(team) : ''
+    ].filter(Boolean).join('\n');
+    try {
+      tgNotifyInitiator_(job.initiator, lines, tables);
+    } catch (err) {
+      Logger.log('Telegram request notify error: ' + err);
+    }
+  });
+}
+
 function getFastSnapshot_(force) {
   if (!force) {
     const cached = readCachedState_();
@@ -657,6 +1000,7 @@ function readRefData_(ss) {
   const last = sh.getLastRow();
   if (last < 2) return {bom: [], refAddresses: []};
   const gVals = sh.getRange(2, 7, last - 1, 1).getValues();
+  const cdeVals = sh.getRange(2, 3, last - 1, 3).getValues();
   const vaVals = sh.getRange(2, 22, last - 1, 6).getValues();
   const refAddresses = [];
   const seenAddr = {};
@@ -665,6 +1009,29 @@ function readRefData_(ss) {
     if (a && !seenAddr[norm_(a)]) {
       seenAddr[norm_(a)] = true;
       refAddresses.push(a);
+    }
+  }
+  const refTeams = [];
+  const refInitiators = [];
+  const seenTeam = {}, seenInit = {};
+  const initiatorTelegram = {};
+  for (let i = 0; i < cdeVals.length; i++) {
+    const r = cdeVals[i];
+    const team = str_(r[0]);
+    const init = str_(r[1]);
+    const tg = str_(r[2]);
+    if (team && !seenTeam[norm_(team)]) {
+      seenTeam[norm_(team)] = true;
+      refTeams.push(team);
+    }
+    if (init && !seenInit[norm_(init)]) {
+      seenInit[norm_(init)] = true;
+      refInitiators.push(init);
+    }
+    if (init && tg) {
+      const k = norm_(init);
+      if (!initiatorTelegram[k]) initiatorTelegram[k] = [];
+      if (initiatorTelegram[k].indexOf(tg) === -1) initiatorTelegram[k].push(tg);
     }
   }
   const bom = [];
@@ -681,7 +1048,13 @@ function readRefData_(ss) {
       type: str_(r[5])
     });
   }
-  return {bom: bom, refAddresses: refAddresses};
+  return {
+    bom: bom,
+    refAddresses: refAddresses,
+    refTeams: refTeams,
+    refInitiators: refInitiators,
+    initiatorTelegram: initiatorTelegram
+  };
 }
 
 function readTeamSheet_(ss) {
@@ -860,6 +1233,9 @@ function readAllTables_(options) {
     archive: readArchive_(ss),
     bom: ref.bom,
     refAddresses: ref.refAddresses,
+    refTeams: ref.refTeams || [],
+    refInitiators: ref.refInitiators || [],
+    initiatorTelegram: ref.initiatorTelegram || {},
     crossdock: readTeamSheet_(ss),
     assets: readAssetsSheet_(ss)
   };
@@ -880,6 +1256,8 @@ function buildClientState_(tables, wms) {
     archive: tables.archive,
     bom: tables.bom,
     refAddresses: tables.refAddresses,
+    teams: tables.refTeams || [],
+    initiators: tables.refInitiators || [],
     crossdock: tables.crossdock,
     assets: tables.assets || [],
     generatedAt: nowIso_()
@@ -1023,27 +1401,31 @@ function journalDetailsFromOp_(op, before, after) {
     });
     return out.join(', ');
   };
+  const nameOf = function(x) {
+    return x ? text(x.name || x.plmId || x.code || x.purchaseDesc) : '';
+  };
 
   let action = '', position = '', qty = '', address = '';
 
   if (type === 'picking_update') {
     action = 'Отбор';
-    const part = text(op.part);
-    position = part ? (part + ' (строка ' + op.row + ')') : ('строка ' + op.row);
+    const part = text(op.part) || text(after && after.part) || text(before && before.part);
+    position = part || ('строка ' + op.row);
     const delta = num_(after && after.fact) - num_(before && before.fact);
     qty = (delta > 0 ? '+' : '') + qtyText(delta);
     address = text(op.picked || (after && after.picked));
   } else if (type === 'picking_header_complete') {
     action = 'Отгрузка сборки';
-    position = 'строка ' + op.row;
+    const part = text(op.part) || text(after && after.part) || text(before && before.part);
+    position = part || ('строка ' + op.row);
     qty = qtyText(op.req);
     address = text((before && before.picked) || op.picked);
   } else if (type === 'picking_add_block') {
     const order = op.order || {};
     action = op.kind === 'assembly' ? 'Создание отбора (узел)' : 'Создание отбора';
-    position = 'заказ #' + text(order.id);
-    if (order.node) position += ' · ' + text(order.node);
-    else if (order.part || order.singleItem) position += ' · ' + text(order.part || order.singleItem);
+    const item = text(order.node || order.part || order.singleItem);
+    const orderId = text(order.id);
+    position = item ? (item + (orderId ? ' · заказ #' + orderId : '')) : ('заказ #' + orderId);
     qty = qtyText(order.qty);
   } else if (type === 'picking_manual_add') {
     const lines = Array.isArray(op.lines) ? op.lines : [];
@@ -1056,7 +1438,7 @@ function journalDetailsFromOp_(op, before, after) {
   } else if (type === 'placement_add') {
     const lines = Array.isArray(op.lines) ? op.lines : [];
     action = 'Размещение';
-    position = joinUnique(lines.map(function(l) { return text(l.name || l.plmId); })) || ('строк: ' + lines.length);
+    position = joinUnique(lines.map(nameOf)) || ('строк: ' + lines.length);
     qty = qtyText(lines.reduce(function(s, l) { return s + num_(l.fact); }, 0));
     address = joinUnique(lines.map(function(l) { return l.address; }));
   } else if (type === 'placement_update') {
@@ -1068,7 +1450,8 @@ function journalDetailsFromOp_(op, before, after) {
     address = text(f.address !== undefined ? f.address : bf.address);
   } else if (type === 'receipt_crossdock') {
     action = 'Кросс-докинг';
-    position = '#' + text(op.receiptId);
+    const desc = text(op.description) || text(after && after.values && after.values[2]);
+    position = desc || ('#' + text(op.receiptId));
     qty = qtyText(op.qty);
   } else if (type === 'move_add') {
     action = 'Перемещение';
@@ -1077,8 +1460,9 @@ function journalDetailsFromOp_(op, before, after) {
     address = text(op.from) + ' → ' + text(op.to);
   } else if (type === 'archive_rows_address') {
     const rows = Array.isArray(op.rows) ? op.rows : [];
+    const names = Array.isArray(after && after.names) ? after.names : [];
     action = 'Перенос адреса в архиве';
-    position = rows.length === 1 ? ('строка ' + rows[0]) : (rows.length + ' строк(и)');
+    position = joinUnique(names) || (rows.length === 1 ? ('строка ' + rows[0]) : (rows.length + ' строк(и)'));
     address = text(op.from) + ' → ' + text(op.to);
   } else if (type === 'asset_anchor_add') {
     action = 'Основное средство';
@@ -1493,28 +1877,40 @@ function applyOps_(ss, ops, tables, user, batchId) {
     } else if (op.type === 'picking_update') {
       const sh = sheet_(SH.PICKING);
       if (!sh) throw new Error('Лист «Отбор» не найден');
+      const rowNo = Number(op.row);
+      const rowInfo = sh.getRange(rowNo, 3, 1, 2).getValues()[0];
+      const rowNode = String(rowInfo[0] || '').trim();
+      const rowPart = String(rowInfo[1] || '').trim();
+      const partName = rowPart || rowNode || String(op.part || '').trim();
       const bf = op.before || {};
       const oldFact = num_(bf.fact);
       const oldPicked = String(bf.picked || '');
-      sh.getRange(Number(op.row), 6, 1, 2).setValues([[num_(op.fact), String(op.picked || '').trim()]]);
-      target = 'Отбор!' + op.row;
+      sh.getRange(rowNo, 6, 1, 2).setValues([[num_(op.fact), String(op.picked || '').trim()]]);
+      target = 'Отбор!' + rowNo;
       before.sheet = SH.PICKING;
-      before.row = Number(op.row);
+      before.row = rowNo;
       before.fact = oldFact;
       before.picked = oldPicked;
-      after = {sheet: SH.PICKING, row: Number(op.row), fact: num_(op.fact), picked: String(op.picked || '').trim()};
-      if (!comment) comment = 'Отбор строки ' + op.row + ': факт ' + oldFact + ' → ' + num_(op.fact) + (op.picked ? ', адрес: ' + op.picked : '');
+      before.part = partName;
+      after = {sheet: SH.PICKING, row: rowNo, fact: num_(op.fact), picked: String(op.picked || '').trim(), part: partName};
+      if (!comment) comment = 'Отбор строки ' + rowNo + ': факт ' + oldFact + ' → ' + num_(op.fact) + (op.picked ? ', адрес: ' + op.picked : '');
     } else if (op.type === 'picking_header_complete') {
       const sh = sheet_(SH.PICKING);
       if (!sh) throw new Error('Лист «Отбор» не найден');
+      const rowNo = Number(op.row);
+      const rowInfo = sh.getRange(rowNo, 3, 1, 2).getValues()[0];
+      const rowNode = String(rowInfo[0] || '').trim();
+      const rowPart = String(rowInfo[1] || '').trim();
+      const partName = rowPart || rowNode || String(op.part || '').trim();
       const bf = op.before || {};
-      sh.getRange(Number(op.row), 6).setValue(num_(op.req));
-      target = 'Отбор!' + op.row;
+      sh.getRange(rowNo, 6).setValue(num_(op.req));
+      target = 'Отбор!' + rowNo;
       before.sheet = SH.PICKING;
-      before.row = Number(op.row);
+      before.row = rowNo;
       before.fact = num_(bf.fact);
-      after = {sheet: SH.PICKING, row: Number(op.row), fact: num_(op.req), picked: null, header: true};
-      if (!comment) comment = 'Сборка отгружена (шапка строки ' + op.row + ')';
+      before.part = partName;
+      after = {sheet: SH.PICKING, row: rowNo, fact: num_(op.req), picked: null, header: true, part: partName};
+      if (!comment) comment = 'Сборка отгружена (шапка строки ' + rowNo + ')';
     } else if (op.type === 'picking_add_block') {
       const sh = sheet_(SH.PICKING);
       if (!sh) throw new Error('Лист «Отбор» не найден');
@@ -1567,13 +1963,17 @@ function applyOps_(ss, ops, tables, user, batchId) {
       const sh = sheet_(SH.ARCHIVE);
       if (!sh) throw new Error('Лист «СКЛАД (архив)» не найден');
       const rows = Array.isArray(op.rows) ? op.rows : [];
+      const rowNames = rows.map(function(r) {
+        const rv = sh.getRange(Number(r), 1, 1, 5).getValues()[0];
+        return String(rv[4] || rv[2] || '').trim();
+      });
       const toVal = String(op.to || '').trim();
       const beforeRows = rows.map(function(r) { return {row: Number(r), value: String(op.from || '').trim()}; });
       const afterRows = rows.map(function(r) { return {row: Number(r), value: toVal}; });
       writeColumnValues_(sh, 1, afterRows);
       target = 'СКЛАД (архив)!' + rows.join(',');
       before = {sheet: SH.ARCHIVE, rows: beforeRows};
-      after = {sheet: SH.ARCHIVE, rows: afterRows};
+      after = {sheet: SH.ARCHIVE, rows: afterRows, names: rowNames};
       if (!comment) comment = 'Перенесён адрес в архиве: ' + op.from + ' → ' + op.to;
     } else if (op.type === 'asset_anchor_add') {
       const sh = ensureAssetsSheet_();
@@ -1791,6 +2191,16 @@ function syncAction_(payload) {
       crossdockMigrated: true
     });
     persistState_(full);
+    try {
+      notifyTeamFromJournal_(ss, applied.journalRows);
+    } catch (e) {
+      Logger.log('Telegram team notify error: ' + e);
+    }
+    try {
+      checkRequestStatusNotifications();
+    } catch (e) {
+      Logger.log('Telegram status check error: ' + e);
+    }
     return {
       ok: true,
       state: snapshotCore_(full),
@@ -2118,12 +2528,6 @@ function doPost(e) {
   }
 }
 
-/** Проверка чтения журнала из редактора Apps Script */
-function testJournal() {
-  const rows = journalForClient_(readJournalRaw_(ss_()));
-  Logger.log('journal rows=' + rows.length + (rows.length ? ', first=' + rows[0].type + ' / ' + rows[0].batchId : ''));
-}
-
 /** Пересобрать компактный снимок _DATA из листов (запустить один раз после обновления) */
 function rebuildSnapshot() {
   const full = buildAndSaveSnapshot_();
@@ -2132,33 +2536,55 @@ function rebuildSnapshot() {
     ', receipts=' + full.receipts.length + ', bom=' + full.bom.length + ', archive=' + full.archive.length);
 }
 
-/** Удобная функция для проверки из редактора Apps Script */
-function testBootstrap() {
-  const st = readAllState_({includeStock: true, includeJournal: true});
-  Logger.log('version=' + st.version + ', picking=' + st.picking.length + ', receipts=' + st.receipts.length + ', placements=' + st.placements.length + ', stock=' + st.stock.length + ', bom=' + st.bom.length + ', journal=' + st.journal.length + ', assets=' + st.assets.length);
-}
-
 /** Автодата в «Запросы!B» при заполнении C или D */
 function onRequestEdit(e) {
   try {
     if (!e || !e.range) return;
     const sh = e.range.getSheet();
-    if (sh.getName() !== SH.REQ) return;
-    const firstRow = Math.max(2, e.range.getRow());
-    const lastRow = Math.max(firstRow, e.range.getLastRow());
-    const firstCol = e.range.getColumn();
-    const lastCol = e.range.getLastColumn();
-    if (lastCol < 3 || firstCol > 4) return;
-    for (let r = firstRow; r <= lastRow; r++) {
-      const c = sh.getRange(r, 3).getValue();
-      const d = sh.getRange(r, 4).getValue();
-      if (isBlank_(c) && isBlank_(d)) continue;
-      const b = sh.getRange(r, 2);
-      if (!isBlank_(b.getValue())) continue;
-      try { if (b.getFormula()) b.clearContent(); } catch (err) {}
-      b.setNumberFormat('dd.MM.yyyy');
-      b.setValue(new Date());
+    const sheetName = sh.getName();
+    if (sheetName !== SH.REQ && sheetName !== SH.PICKING && sheetName !== SH.TEAM) return;
+
+    if (sheetName === SH.TEAM) {
+      const firstRow = Math.max(2, e.range.getRow());
+      const lastRow = Math.max(firstRow, e.range.getLastRow());
+      for (let r = firstRow; r <= lastRow; r++) {
+        const vals = sh.getRange(r, 1, 1, 7).getValues()[0];
+        notifyTeamRow_(e.source || null, r, vals);
+      }
+      return;
     }
+
+    if (sheetName === SH.PICKING) {
+      const fc = e.range.getColumn();
+      const lc = e.range.getLastColumn();
+      const affectsStatus = (fc <= 1 && lc >= 1) || (fc <= 6 && lc >= 4);
+      if (!affectsStatus) return;
+    }
+
+    if (sheetName === SH.REQ) {
+      const firstRow = Math.max(2, e.range.getRow());
+      const lastRow = Math.max(firstRow, e.range.getLastRow());
+      const firstCol = e.range.getColumn();
+      const lastCol = e.range.getLastColumn();
+
+      // Автодата в «Запросы!B» при заполнении C или D
+      if (lastCol >= 3 && firstCol <= 4) {
+        for (let r = firstRow; r <= lastRow; r++) {
+          const c = sh.getRange(r, 3).getValue();
+          const d = sh.getRange(r, 4).getValue();
+          if (isBlank_(c) && isBlank_(d)) continue;
+          const b = sh.getRange(r, 2);
+          if (!isBlank_(b.getValue())) continue;
+          try { if (b.getFormula()) b.clearContent(); } catch (err) {}
+          b.setNumberFormat('dd.MM.yyyy');
+          b.setValue(new Date());
+        }
+      }
+    }
+
+    // Статус «Запросы!J» считается формулой, поэтому проверяем его
+    // после изменений и в «Запросы», и в «Отбор».
+    checkRequestStatusNotifications(e.source || undefined);
   } catch (err) {
     Logger.log('onRequestEdit error: ' + err);
   }
@@ -2171,6 +2597,8 @@ function installRequestDateTrigger() {
       if (t.getHandlerFunction() === 'onRequestEdit') ScriptApp.deleteTrigger(t);
     });
     const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    clearTelegramInitiatorCache();
+    initTelegramRequestStatuses();
     const tr = ScriptApp.newTrigger('onRequestEdit')
       .forSpreadsheet(ss)
       .onEdit()
@@ -2179,19 +2607,5 @@ function installRequestDateTrigger() {
   } catch (err) {
     Logger.log('installRequestDateTrigger error: ' + err);
     throw err;
-  }
-}
-
-function debugRequestDate() {
-  const trs = ScriptApp.getProjectTriggers().map(function(t) {
-    return t.getHandlerFunction() + ':' + t.getEventType();
-  });
-  Logger.log('Триггеры: ' + (trs.join(', ') || 'нет'));
-  const sh = ss_().getSheetByName(SH.REQ);
-  if (!sh) { Logger.log('Лист не найден: ' + SH.REQ); return; }
-  Logger.log('Лист=' + sh.getName() + ', строк=' + sh.getLastRow());
-  const last = Math.min(sh.getLastRow(), 15);
-  for (let r = 2; r <= last; r++) {
-    Logger.log('r' + r + ' B=[' + sh.getRange(r, 2).getValue() + '] ф-ла=[' + sh.getRange(r, 2).getFormula() + '] C=[' + sh.getRange(r, 3).getValue() + '] D=[' + sh.getRange(r, 4).getValue() + ']');
   }
 }

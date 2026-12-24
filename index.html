@@ -562,35 +562,15 @@ function recomputeDerived(db){
   __pickingBlocksCache = null;
   __pickingBlocksSource = null;
   db.stock = computeStock(db);
-  const byKey = new Map();
-  db.stock.forEach(function(s){
-    if(s.address && norm(s.address) !== 'брак' && norm(s.address) !== 'неликвид'){
-      const keys = [];
-      if(s.code) keys.push(normItemKey(s.code));
-      if(s.name) keys.push(normItemKey(s.name));
-      uniq(keys).forEach(function(k){
-        if(!k) return;
-        if(!byKey.has(k)) byKey.set(k, []);
-        const arr = byKey.get(k);
-        if(arr.indexOf(s) === -1) arr.push(s);
-      });
-    }
-  });
   db.picking.forEach(function(p){
     if(p.part){
-      const matches = byKey.get(normItemKey(p.part)) || [];
-      const addrs = [];
-      let total = 0;
-      let hasUnq = false;
-      matches.forEach(function(s){
-        if(!s.hasQty || s.actual > 0){
-          if(addrs.indexOf(s.address) === -1) addrs.push(s.address);
-        }
-        if(s.hasQty) total += Math.max(0, s.actual);
-        else hasUnq = true;
+      const addresses = pickingAddressOptionsForRow(db, p);
+      p.addrList = addresses.map(function(x){ return x.value; }).join(' / ');
+      let total = 0, hasUnq = false;
+      addresses.forEach(function(x){
+        if(x.unlimited) hasUnq = true;
+        total += x.qty || 0;
       });
-      addrs.sort(COLLATOR.compare);
-      p.addrList = addrs.join(' / ');
       p.freeStock = total > 0 ? total : (hasUnq ? 'Есть на складе' : 0);
     }
     if(p.node || p.part) p.done = (p.req > 0 && p.fact >= p.req) ? 'Да' : '';
@@ -705,6 +685,79 @@ function getAvailability(address, code, name){
   return {rows:rows, qty:qty, unlimited:unlimited};
 }
 
+function pickingItemIdentity(db, p){
+  const plm = str(p && p.plmId);
+  const part = str(p && p.part);
+  if(plm && part) return {plmId:plm, name:part};
+  const bom = (db && db.bom) || [];
+  if(part){
+    let b = bom.filter(function(x){ return norm(x.id) === norm(part); })[0];
+    if(b && str(b.id) && str(b.name)) return {plmId:str(b.id), name:str(b.name)};
+    b = bom.filter(function(x){ return norm(x.name) === norm(part); })[0];
+    if(b && str(b.id) && str(b.name)) return {plmId:str(b.id), name:str(b.name)};
+  }
+  if(plm){
+    const b = bom.filter(function(x){ return norm(x.id) === norm(plm); })[0];
+    if(b && str(b.id) && str(b.name)) return {plmId:str(b.id), name:str(b.name)};
+  }
+  return {plmId:plm, name:part};
+}
+
+function pickingStockRowsFor(db, p, address){
+  const stock = (db && db.stock) || [];
+  const info = pickingItemIdentity(db, p);
+  const plm = norm(info.plmId), nm = norm(info.name);
+  const hasBothFields = !!(p && str(p.plmId) && str(p.part));
+  let rows = [];
+  if(plm && nm){
+    rows = stock.filter(function(s){ return norm(s.code) === plm && norm(s.name) === nm; });
+  }
+  if(!rows.length && !hasBothFields){
+    const part = norm(p && p.part);
+    if(part){
+      rows = stock.filter(function(s){ return norm(s.code) === part || norm(s.name) === part; });
+    } else if(plm){
+      rows = stock.filter(function(s){ return norm(s.code) === plm; });
+    }
+  }
+  if(address){
+    const a = norm(address);
+    rows = rows.filter(function(s){ return norm(s.address) === a; });
+  }
+  return rows;
+}
+
+function pickingAddressOptionsForRow(db, p){
+  const rows = pickingStockRowsFor(db, p, '');
+  const map = {}, order = [];
+  rows.forEach(function(s){
+    if(!str(s.address)) return;
+    if(s.hasQty && !(num(s.actual) > 0)) return;
+    const k = norm(s.address);
+    if(!map[k]){ map[k] = {value:s.address, qty:0, unlimited:false}; order.push(k); }
+    if(!s.hasQty) map[k].unlimited = true; else map[k].qty += Math.max(0, num(s.actual));
+  });
+  return order.map(function(k){
+    const o = map[k];
+    const temp = isTempAddress(o.value);
+    return {
+      value:o.value, label:o.value, temp:temp,
+      meta:(temp ? 'временный · ' : '') + (o.unlimited ? 'есть на складе' : fmtQty(o.qty) + ' шт.'),
+      search:o.value, qty:o.qty, unlimited:o.unlimited
+    };
+  }).sort(function(a, b){ return COLLATOR.compare(a.value, b.value); });
+}
+
+function pickingAvailability(address, p){
+  const rows = pickingStockRowsFor(app.db || {}, p, address);
+  let qty = 0, unlimited = false;
+  rows.forEach(function(s){
+    if(!s.hasQty) unlimited = true;
+    else qty += Math.max(0, num(s.actual));
+  });
+  return {rows:rows, qty:qty, unlimited:unlimited};
+}
+
 function itemsAtAddress(address){
   const a = norm(address);
   const rows = (app.db.stock || []).filter(function(s){ return norm(s.address) === a && (!s.hasQty || s.actual > 0); });
@@ -746,16 +799,39 @@ function availabilityForPartIn(db, address, partKey){
 function availabilityForPart(address, partKey){
   return availabilityForPartIn(app.db, address, partKey);
 }
+function availabilityForExactItemIn(db, address, plmId, name){
+  const a = norm(address), plm = norm(plmId), nm = norm(name);
+  let qty = 0, unlimited = false;
+  if(!a || !plm || !nm) return {qty:0, unlimited:false};
+  ((db && db.stock) || []).forEach(function(s){
+    if(norm(s.address) !== a || norm(s.code) !== plm || norm(s.name) !== nm) return;
+    if(!s.hasQty) unlimited = true; else qty += Math.max(0, num(s.actual));
+  });
+  return {qty:qty, unlimited:unlimited};
+}
 function addressOptionsForPick(plmId, name){
-  const partKey = pickPartKey(plmId, name);
-  if(!partKey) return [];
-  const map = {};
-  const order = [];
-  ((app.db && app.db.stock) || []).forEach(function(s){
+  const plm = norm(plmId), nm = norm(name);
+  if(!plm && !nm) return [];
+  return placementPrimaryAddressOptions(plmId, name);
+}
+function refAddressOptions(){
+  const refSet = new Set((app.db.refAddresses || []).map(norm));
+  return addressOptions().filter(function(o){ return refSet.has(norm(o.value)); });
+}
+function isKnownLookupItem(plmId, name){
+  const c = norm(plmId), n = norm(name);
+  if(c && app.lookups && app.lookups.codesMap && app.lookups.codesMap.has(c)) return true;
+  if(n && app.lookups && app.lookups.namesMap && app.lookups.namesMap.has(n)) return true;
+  return false;
+}
+function placementPrimaryAddressOptionsIn(db, plmId, name){
+  const plm = norm(plmId), nm = norm(name);
+  if(!plm && !nm) return [];
+  const map = {}, order = [];
+  ((db && db.stock) || []).forEach(function(s){
     if(!str(s.address)) return;
-    const sk = s.code ? normItemKey(s.code) : '';
-    const sn = s.name ? normItemKey(s.name) : '';
-    if(sk !== partKey && sn !== partKey) return;
+    if(plm && norm(s.code) !== plm) return;
+    if(nm && norm(s.name) !== nm) return;
     if(s.hasQty && !(num(s.actual) > 0)) return;
     const k = norm(s.address);
     if(!map[k]){ map[k] = {value:s.address, qty:0, unlimited:false}; order.push(k); }
@@ -765,19 +841,57 @@ function addressOptionsForPick(plmId, name){
     const o = map[k];
     const temp = isTempAddress(o.value);
     return {
-      value: o.value, label: o.value, temp: temp,
-      meta: (temp ? 'временный · ' : '') + (o.unlimited ? 'есть на складе' : fmtQty(o.qty) + ' шт.'),
-      search: o.value, qty: o.qty, unlimited: o.unlimited
+      value:o.value, label:o.value, temp:temp,
+      meta:(temp ? 'временный · ' : '') + (o.unlimited ? 'есть на складе' : fmtQty(o.qty) + ' шт.'),
+      search:o.value, qty:o.qty, unlimited:o.unlimited
     };
   }).sort(function(a, b){ return COLLATOR.compare(a.value, b.value); });
 }
-function refAddressOptions(){
-  const refSet = new Set((app.db.refAddresses || []).map(norm));
-  return addressOptions().filter(function(o){ return refSet.has(norm(o.value)); });
+function placementPrimaryAddressOptions(plmId, name){
+  return placementPrimaryAddressOptionsIn(app.db, plmId, name);
 }
 function placementAddressOptions(plmId, name){
+  const plm = norm(plmId), nm = norm(name);
+  if(!plm && !nm) return refAddressOptions();
+  if(!isKnownLookupItem(plmId, name)) return refAddressOptions();
+  return placementPrimaryAddressOptions(plmId, name);
+}
+function itemRevisionList(plmId, name){
   const partKey = pickPartKey(plmId, name);
-  return partKey ? addressOptionsForPick(plmId, name).slice() : refAddressOptions();
+  if(!partKey) return [];
+  const seen = {}, out = [];
+  function add(rev){
+    const r = str(rev);
+    if(r && !seen[norm(r)]){ seen[norm(r)] = 1; out.push(r); }
+  }
+  function matches(code, nm){
+    return (str(code) && normItemKey(code) === partKey) || (str(nm) && normItemKey(nm) === partKey);
+  }
+  const db = app.db || {};
+  (db.bom || []).forEach(function(x){ if(matches(x.id, x.name)) add(x.revision); });
+  (db.stock || []).forEach(function(x){ if(matches(x.code, x.name)) add(x.revision); });
+  (db.archive || []).forEach(function(x){ if(matches(x.code, x.name)) add(x.revision); });
+  (db.placements || []).forEach(function(x){ if(matches(x.plmId, x.name)) add(x.revision); });
+  (db.moves || []).forEach(function(x){ if(matches(x.code, x.name)) add(x.revision); });
+  (db.picking || []).forEach(function(x){ if(matches(x.plmId, x.part)) add(x.revision); });
+  return out.sort(COLLATOR.compare);
+}
+function revisionOptions(plmId, name){
+  return itemRevisionList(plmId, name).map(function(r){
+    return {value:r, label:r, search:r};
+  });
+}
+function moveFromAddressOptions(){
+  const activeTemp = {};
+  tempReminderAddresses().forEach(function(a){ activeTemp[norm(a)] = true; });
+  const byKey = {};
+  refAddressOptions().forEach(function(o){ byKey[norm(o.value)] = o; });
+  addressOptions().forEach(function(o){
+    if(activeTemp[norm(o.value)]) byKey[norm(o.value)] = o;
+  });
+  return Object.keys(byKey).map(function(k){ return byKey[k]; }).sort(function(a, b){
+    return COLLATOR.compare(a.value, b.value);
+  });
 }
 function validateManualPickLines(db, lines){
   const need = {};
@@ -789,14 +903,13 @@ function validateManualPickLines(db, lines){
     if(!plm && !nm) throw new Error('Строка ' + (i + 1) + ': укажите PLM ID или наименование');
     if(!addr) throw new Error('Строка ' + (i + 1) + ': укажите адрес');
     if(qty <= 0) throw new Error('Строка ' + (i + 1) + ': факт должен быть больше 0');
-    const pk = pickPartKey(plm, nm);
-    const key = pk + '||' + norm(addr);
-    if(!need[key]) need[key] = {qty:0, partKey:pk, address:addr, line:i + 1};
+    const key = norm(plm) + '||' + norm(nm) + '||' + norm(addr);
+    if(!need[key]) need[key] = {qty:0, plmId:plm, name:nm, address:addr, line:i + 1};
     need[key].qty += qty;
   });
   Object.keys(need).forEach(function(k){
     const n = need[k];
-    const av = availabilityForPartIn(db, n.address, n.partKey);
+    const av = availabilityForExactItemIn(db, n.address, n.plmId, n.name);
     if(!av.unlimited && n.qty > av.qty + 1e-9){
       throw new Error('Строка ' + n.line + ': на адресе ' + n.address + ' в наличии только ' + fmtQty(av.qty) + ' шт.');
     }
@@ -1788,7 +1901,7 @@ function buildWaveGroups(orderFilter){
     if(!addrs.length) return;
     let chosen = null, av = null;
     for(let i=0;i<addrs.length;i++){
-      const check = getAvailability(addrs[i], p.part, '');
+      const check = pickingAvailability(addrs[i], p);
       if(check.unlimited || check.qty > 0){ chosen = addrs[i]; av = check; break; }
     }
     if(!chosen) return;
@@ -1855,7 +1968,7 @@ function itemAddressChecklist(p){
   if(!addrs.length) return '<div class="small muted">Нет доступных адресов с остатком.</div>';
   let h = '';
   addrs.forEach(function(a, idx){
-    const av = getAvailability(a, p.part, '');
+    const av = pickingAvailability(a, p);
     if(!av.unlimited && av.qty <= 0) return;
     const max = av.unlimited ? rem : Math.min(rem, av.qty);
     const def = idx === 0 ? max : 0;
@@ -1997,7 +2110,7 @@ function asmBlockAvailCount(blk){
     if(!ok){
       const addrs = splitAddressTokens(p.addrList);
       for(let i=0;i<addrs.length;i++){
-        const av = getAvailability(addrs[i], p.part, '');
+        const av = pickingAvailability(addrs[i], p);
         if(av.unlimited || av.qty > 0){ ok = true; break; }
       }
     }
@@ -2062,7 +2175,7 @@ function applyPickAllocations(row, allocations, silent){
 }
 
 function openManualPickingModal(){
-  const body = '<div id="mp-lines" class="lines">' + pickLineHtml({plmId:'', name:'', fact:1, address:'', team:'', initiator:''}) + '</div>' +
+  const body = '<div id="mp-lines" class="lines">' + pickLineHtml({plmId:'', name:'', fact:1, address:'', revision:'', team:'', initiator:''}) + '</div>' +
     '<div class="row-wrap mt8"><button class="btn btn-sm" type="button" id="mp-add-line">Добавить строку</button>' +
     '<span class="small muted" id="mp-summary"></span></div>';
   const foot = '<button class="btn" type="button" data-act="modal-close">Отмена</button>' +
@@ -2094,7 +2207,7 @@ function openManualPickingModal(){
       });
       root.querySelector('#mp-add-line').addEventListener('click', function(){
         const div = document.createElement('div');
-        div.innerHTML = pickLineHtml({plmId:'', name:'', fact:1, address:'', team:'', initiator:''});
+        div.innerHTML = pickLineHtml({plmId:'', name:'', fact:1, address:'', revision:'', team:'', initiator:''});
         const lineEl = div.firstElementChild;
         linesBox.appendChild(lineEl);
         bindLine(lineEl);
@@ -2108,6 +2221,7 @@ function openManualPickingModal(){
             name: lineEl.querySelector('[data-name]').value.trim(),
             fact: num(lineEl.querySelector('[data-fact]').value),
             address: lineEl.querySelector('[data-address]').value.trim(),
+            revision: lineEl.querySelector('[data-revision]') ? lineEl.querySelector('[data-revision]').value.trim() : '',
             team: lineEl.querySelector('[data-team]').value.trim(),
             initiator: lineEl.querySelector('[data-initiator]').value.trim()
           };
@@ -2118,6 +2232,15 @@ function openManualPickingModal(){
           if(!l.plmId && !l.name){ toast('Строка ' + (i+1) + ': укажите PLM ID или наименование', 'error'); return; }
           if(!l.address){ toast('Строка ' + (i+1) + ': укажите адрес (только адреса с наличием позиции)', 'error'); return; }
           if(l.fact <= 0){ toast('Строка ' + (i+1) + ': факт должен быть больше 0', 'error'); return; }
+          const revs = itemRevisionList(l.plmId, l.name);
+          if(revs.length){
+            if(!l.revision){ toast('Строка ' + (i+1) + ': выберите ревизию', 'error'); return; }
+            if(!revs.some(function(r){ return norm(r) === norm(l.revision); })){
+              toast('Строка ' + (i+1) + ': ревизия «' + l.revision + '» не соответствует номенклатуре', 'error'); return;
+            }
+          } else {
+            l.revision = '';
+          }
           if(!(app.lookups.addresses||[]).some(function(a){ return norm(a) === norm(l.address); })) registerTempAddress(l.address);
         }
         try{
@@ -2127,7 +2250,7 @@ function openManualPickingModal(){
           return;
         }
         const payloadLines = lines.map(function(l){
-          return {date: todayISO(), plmId: l.plmId, name: l.name, fact: l.fact, address: l.address, team: l.team, initiator: l.initiator};
+          return {date: todayISO(), plmId: l.plmId, name: l.name, fact: l.fact, address: l.address, revision: l.revision, team: l.team, initiator: l.initiator};
         });
         const op = {
           id: newOpId(), type: 'picking_manual_add', source: 'manual', date: todayISO(),
@@ -2551,67 +2674,122 @@ function renderMoves(){
 function journalDetails(j){
   const after = (j && j.after && typeof j.after === 'object') ? j.after : {};
   const before = (j && j.before && typeof j.before === 'object') ? j.before : {};
-  const d = after.details || before.details || null;
-  if(d && (d.action || d.position || d.qty || d.address)) return d;
-
+  const d = after.details || before.details || {};
   const type = str(j && j.type);
   const target = str(j && j.target);
-  const targetRow = (target.indexOf('!') !== -1 ? target.split('!').slice(1).join('!') : target);
+  const targetRow = target.indexOf('!') !== -1 ? target.split('!').slice(1).join('!') : target;
   const qtyFmt = function(v){
     const n = num(v);
     return (Math.abs(n - Math.round(n)) < 1e-9 ? String(Math.round(n)) : String(Math.round(n * 1000) / 1000).replace('.', ',')) + ' шт.';
   };
+  const joinUnique = function(list){
+    const out = [];
+    (list || []).forEach(function(x){
+      const s = str(x);
+      if(s && out.indexOf(s) === -1) out.push(s);
+    });
+    return out.join(', ');
+  };
+  const byRow = function(list, row){
+    return (list || []).filter(function(x){ return Number(x.row) === Number(row); })[0] || null;
+  };
+  const pickName = function(row){
+    const p = byRow((app.db && app.db.picking) || [], row);
+    return p ? str(p.part || p.node) : '';
+  };
+  const blockNames = function(list, startRow, count, nameKey, codeKey){
+    const out = [];
+    const start = Number(startRow || 0);
+    const n = Number(count || 0);
+    if(!start || !n) return out;
+    for(let r = start; r < start + n; r++){
+      const x = byRow(list, r);
+      const s = x ? (str(x[nameKey]) || str(x[codeKey])) : '';
+      if(s && out.indexOf(s) === -1) out.push(s);
+    }
+    return out;
+  };
 
-  let action = '', position = '', qty = '', address = '';
+  let action = str(d.action), position = str(d.position), qty = str(d.qty), address = str(d.address);
+
+  if(/^rollback/i.test(type)){
+    return {action: action || 'Откат', position: position || target, qty: qty, address: address};
+  }
 
   if(type === 'picking_update'){
-    action = 'Отбор';
+    action = action || 'Отбор';
     const row = after.row != null ? after.row : (before.row != null ? before.row : targetRow);
-    position = 'строка ' + row;
+    position = pickName(row) || str(after.part || before.part) || position;
     const delta = num(after.fact) - num(before.fact);
-    qty = (delta > 0 ? '+' : '') + qtyFmt(delta);
-    address = str(after.picked || before.picked);
+    qty = qty || ((delta > 0 ? '+' : '') + qtyFmt(delta));
+    address = address || str(after.picked || before.picked);
   } else if(type === 'picking_header_complete'){
-    action = 'Отгрузка сборки';
-    position = 'строка ' + (after.row || before.row || targetRow);
-    qty = qtyFmt(after.fact != null ? after.fact : before.fact);
-    address = str(before.picked || '');
-  } else if(type === 'placement_update'){
-    action = 'Изменение размещения';
-    const f = after.fields || {}, bf = before.fields || {};
-    position = str(f.name || f.plmId || bf.name || bf.plmId) || ('строка ' + (after.row || before.row || targetRow));
-    qty = qtyFmt(f.fact !== undefined ? f.fact : bf.fact);
-    address = str(f.address !== undefined ? f.address : bf.address);
-  } else if(type === 'move_add'){
-    action = 'Перемещение';
-    const vals = after.values || [];
-    position = str(vals[2] || vals[1] || '');
-    qty = qtyFmt(vals[3]);
-    address = str(vals[0]) + (vals[4] ? ' → ' + str(vals[4]) : '');
-  } else if(type === 'receipt_crossdock'){
-    action = 'Кросс-докинг';
-    const vals = after.values || [];
-    position = '#' + str(vals[1] || '');
-    qty = qtyFmt(vals[3]);
-    address = str(vals[4] || '');
+    action = action || 'Отгрузка сборки';
+    const row = after.row != null ? after.row : (before.row != null ? before.row : targetRow);
+    position = pickName(row) || str(after.part || before.part) || position;
+    qty = qty || qtyFmt(after.fact != null ? after.fact : before.fact);
+    address = address || str(before.picked || '');
   } else if(type === 'picking_add_block'){
-    action = 'Создание отбора';
-    position = 'заказ #' + str(after.orderId || '');
+    action = action || 'Создание отбора';
+    const orderId = str(after.orderId);
+    let node = '';
+    const parts = [];
+    const start = Number(after.startRow || 0);
+    const n = Number(after.count || 0);
+    for(let r = start; r < start + n; r++){
+      const p = byRow((app.db && app.db.picking) || [], r);
+      if(!p) continue;
+      if(p.node && !node) node = str(p.node);
+      else if(p.part) parts.push(str(p.part));
+    }
+    const names = node || joinUnique(parts);
+    position = names ? (names + (orderId ? ' · заказ #' + orderId : '')) : (position || ('заказ #' + orderId));
   } else if(type === 'picking_manual_add'){
-    action = 'Ручной отбор';
-    position = 'строк: ' + (after.count || 0);
+    action = action || 'Ручной отбор';
+    const names = blockNames((app.db && app.db.picking) || [], after.startRow, after.count, 'part', 'plmId');
+    position = joinUnique(names) || position || ('строк: ' + (after.count || 0));
   } else if(type === 'placement_add'){
-    action = 'Размещение';
-    position = after.count ? ('строк: ' + after.count) : '';
+    action = action || 'Размещение';
+    const names = blockNames((app.db && app.db.placements) || [], after.startRow, after.count, 'name', 'plmId');
+    position = joinUnique(names) || position || (after.count ? ('строк: ' + after.count) : '');
+  } else if(type === 'placement_update'){
+    action = action || 'Изменение размещения';
+    const f = after.fields || {}, bf = before.fields || {};
+    const p = byRow((app.db && app.db.placements) || [], after.row || before.row || targetRow);
+    position = str(f.name || f.plmId || bf.name || bf.plmId) || (p ? str(p.name || p.plmId) : '') || position;
+    qty = qty || qtyFmt(f.fact !== undefined ? f.fact : bf.fact);
+    address = address || str(f.address !== undefined ? f.address : bf.address);
+  } else if(type === 'move_add'){
+    action = action || 'Перемещение';
+    const vals = after.values || [];
+    position = str(vals[2] || vals[1]) || position;
+    qty = qty || qtyFmt(vals[3]);
+    address = address || (str(vals[0]) + (vals[4] ? ' → ' + str(vals[4]) : ''));
+  } else if(type === 'receipt_crossdock'){
+    action = action || 'Кросс-докинг';
+    const vals = after.values || [];
+    position = str(after.description || vals[2]) || position || ('#' + str(vals[1] || ''));
+    qty = qty || qtyFmt(vals[3]);
+    address = address || str(vals[4] || '');
   } else if(type === 'archive_rows_address'){
-    action = 'Перенос адреса в архиве';
-    position = target;
+    action = action || 'Перенос адреса в архиве';
+    const rows = ((after.rows || before.rows || []) || []).map(function(x){
+      return x && x.row !== undefined ? x.row : x;
+    });
+    const names = [];
+    rows.forEach(function(r){
+      const a = byRow((app.db && app.db.archive) || [], r);
+      if(a){
+        const s = str(a.name || a.code);
+        if(s && names.indexOf(s) === -1) names.push(s);
+      }
+    });
+    position = joinUnique(names) || position || (rows.length === 1 ? ('строка ' + rows[0]) : (rows.length + ' строк(и)'));
   } else if(type === 'asset_anchor_add'){
-    action = 'Основное средство';
-    position = target;
-  } else if(/^rollback/i.test(type)){
-    action = 'Откат';
-    position = target;
+    action = action || 'Основное средство';
+    const vals = after.values || [];
+    const a = byRow((app.db && app.db.assets) || [], after.row || targetRow);
+    position = str(vals[3] || vals[2] || vals[4]) || (a ? str(a.name || a.plmId || a.desc) : '') || position;
   }
 
   return {action: action, position: position, qty: qty, address: address};
@@ -2710,6 +2888,7 @@ function placementLineHtml(line){
       '<div class="field"><label class="field-label">Наименование</label><div class="combo"><input class="input" data-name placeholder="Начните вводить наименование…" value="'+esc(line.name||'')+'"></div><div class="field-hint" data-name-hint></div></div>' +
       '<div class="field"><label class="field-label">Требуется</label><input class="input" data-required aria-label="Требуется" type="number" min="0" step="1" value="'+esc(line.required != null ? line.required : '')+'"></div>' +
       '<div class="field"><label class="field-label">Факт</label><input class="input" data-fact aria-label="Факт" type="number" min="0" step="1" value="'+esc(line.fact != null ? line.fact : '')+'"></div>' +
+      '<div class="field"><label class="field-label">Ревизия</label><div class="combo"><input class="input" data-revision placeholder="Ревизия" value="'+esc(line.revision||'')+'"></div></div>' +
       '<div class="field"><label class="field-label">Адрес</label><div class="combo"><input class="input" data-address placeholder="Адрес или временный…" value="'+esc(line.address||'')+'"></div></div>' +
       '<button class="btn btn-sm btn-ghost" type="button" data-remove-line title="Удалить строку">×</button>' +
     '</div></div>';
@@ -2722,6 +2901,7 @@ function pickLineHtml(line){
       '<div class="field"><label class="field-label">PLM ID</label><div class="combo"><input class="input" data-plm placeholder="Начните вводить код…" value="'+esc(line.plmId||'')+'"></div></div>' +
       '<div class="field"><label class="field-label">Наименование</label><div class="combo"><input class="input" data-name placeholder="Начните вводить наименование…" value="'+esc(line.name||'')+'"></div></div>' +
       '<div class="field"><label class="field-label">Факт</label><input class="input" data-fact aria-label="Факт" type="number" min="1" step="1" value="'+esc(line.fact != null ? line.fact : 1)+'"></div>' +
+      '<div class="field"><label class="field-label">Ревизия</label><div class="combo"><input class="input" data-revision placeholder="Ревизия" value="'+esc(line.revision||'')+'"></div></div>' +
       '<div class="field"><label class="field-label">Адрес</label><div class="combo"><input class="input" data-address placeholder="Адрес с наличием…" value="'+esc(line.address||'')+'"></div></div>' +
 '<div class="field"><label class="field-label">Команда</label><div class="combo"><input class="input" data-team placeholder="Команда" value="'+esc(line.team||'')+'"></div></div>' +
 '<div class="field"><label class="field-label">Инициатор</label><div class="combo"><input class="input" data-initiator placeholder="Инициатор" value="'+esc(line.initiator||'')+'"></div></div>' +
@@ -2797,20 +2977,35 @@ function pickLineAttach(lineEl, getOtherLines){
   const plmInput = lineEl.querySelector('[data-plm]');
   const nameInput = lineEl.querySelector('[data-name]');
   const addrInput = lineEl.querySelector('[data-address]');
+  const revInput = lineEl.querySelector('[data-revision]');
   const factInput = lineEl.querySelector('[data-fact]');
   const teamInput = lineEl.querySelector('[data-team]');
   const initInput = lineEl.querySelector('[data-initiator]');
+  let lastPartKey = '';
+  function syncRevision(reset){
+    if(!revInput) return;
+    const revs = itemRevisionList(plmInput.value, nameInput.value);
+    if(!revs.length){ revInput.value = ''; return; }
+    const cur = revInput.value.trim();
+    if(!reset){
+      const found = revs.filter(function(r){ return norm(r) === norm(cur); })[0];
+      revInput.value = found || '';
+      return;
+    }
+    if(cur && revs.some(function(r){ return norm(r) === norm(cur); })) return;
+    revInput.value = revs.length === 1 ? revs[0] : '';
+  }
   function linesEls(){
     if(typeof getOtherLines === 'function') return getOtherLines() || [];
     const box = lineEl.closest('.lines') || lineEl.parentElement;
     return Array.from(box.querySelectorAll('[data-line]'));
   }
-  function otherUsed(partKey, addrNorm){
+  function otherUsed(plmVal, nmVal, addrNorm){
     let used = 0;
     linesEls().forEach(function(el){
       if(el === lineEl) return;
-      const ok = pickPartKey(el.querySelector('[data-plm]').value, el.querySelector('[data-name]').value);
-      if(ok !== partKey) return;
+      if(norm(el.querySelector('[data-plm]').value) !== norm(plmVal)) return;
+      if(norm(el.querySelector('[data-name]').value) !== norm(nmVal)) return;
       if(norm(el.querySelector('[data-address]').value) !== addrNorm) return;
       used += num(el.querySelector('[data-fact]').value);
     });
@@ -2819,6 +3014,7 @@ function pickLineAttach(lineEl, getOtherLines){
   function refresh(){
     const plm = plmInput.value.trim(), nm = nameInput.value.trim();
     const partKey = pickPartKey(plm, nm);
+    if(partKey !== lastPartKey){ lastPartKey = partKey; syncRevision(true); }
     const opts = addressOptionsForPick(plm, nm);
     const curAddr = addrInput.value.trim();
     let chosen = null;
@@ -2828,9 +3024,9 @@ function pickLineAttach(lineEl, getOtherLines){
     }
     factInput.removeAttribute('max');
     if(!partKey || !opts.length || !chosen) return;
-    const av = availabilityForPart(chosen.value, partKey);
+    const av = availabilityForExactItemIn(app.db, chosen.value, plm, nm);
     if(av.unlimited) return;
-    const used = otherUsed(partKey, norm(chosen.value));
+    const used = otherUsed(plm, nm, norm(chosen.value));
     const left = Math.max(0, av.qty - used);
     factInput.setAttribute('max', String(left));
     const f = num(factInput.value);
@@ -2853,6 +3049,10 @@ function pickLineAttach(lineEl, getOtherLines){
     allowCustom: false,
     onSelect: function(){ refresh(); }
   });
+  if(revInput){
+    attachCombo(revInput, function(){ return revisionOptions(plmInput.value, nameInput.value); }, { allowCustom: false });
+    revInput.addEventListener('change', function(){ syncRevision(false); });
+  }
   [plmInput, nameInput].forEach(function(inp){ inp.addEventListener('change', refresh); });
   addrInput.addEventListener('change', refresh);
   factInput.addEventListener('input', refresh);
@@ -2860,7 +3060,7 @@ function pickLineAttach(lineEl, getOtherLines){
   if(teamInput) attachCombo(teamInput, teamOptions, { allowCustom: true, customMeta: 'введённая вручную' });
   if(initInput) attachCombo(initInput, initiatorOptions, { allowCustom: true, customMeta: 'введён вручную' });
   refresh();
-  return {refresh: refresh, plmInput: plmInput, nameInput: nameInput, addrInput: addrInput, factInput: factInput};
+  return {refresh: refresh, plmInput: plmInput, nameInput: nameInput, addrInput: addrInput, revInput: revInput, factInput: factInput};
 }
 
 function refOptions(kind){
@@ -2886,16 +3086,25 @@ function attachPlacementLine(lineEl){
   const nameInput = lineEl.querySelector('[data-name]');
   const hint = lineEl.querySelector('[data-name-hint]');
   const addrInput = lineEl.querySelector('[data-address]');
+  const revInput = lineEl.querySelector('[data-revision]');
+  function syncRevision(reset){
+    if(!revInput) return;
+    const revs = itemRevisionList(plmInput.value, nameInput.value);
+    if(!revs.length){ revInput.value = ''; return; }
+    const cur = revInput.value.trim();
+    if(cur && revs.some(function(r){ return norm(r) === norm(cur); })) return;
+    revInput.value = reset ? (revs.length === 1 ? revs[0] : '') : '';
+  }
   const plmCombo = attachCombo(plmInput, codeOptions, {
     onSelect: function(o){
       if(hint) hint.textContent = '';
-      setNameByChoices(nameInput, o.names || [], function(){ if(hint) hint.textContent = ''; });
+      setNameByChoices(nameInput, o.names || [], function(){ if(hint) hint.textContent = ''; syncRevision(true); });
     }
   });
   const nameCombo = attachCombo(nameInput, nameOptions, {
     onSelect: function(o){
       if(hint) hint.textContent = '';
-      setPlmByChoices(plmInput, o.codes || [], function(){ if(hint) hint.textContent = ''; });
+      setPlmByChoices(plmInput, o.codes || [], function(){ if(hint) hint.textContent = ''; syncRevision(true); });
     }
   });
   const addrCombo = attachCombo(addrInput, function(){
@@ -2912,7 +3121,17 @@ function attachPlacementLine(lineEl){
     const v = addrInput.value.trim();
     if(v && !isRefAddress(v)) registerTempAddress(v);
   });
-  return {plmCombo:plmCombo, nameCombo:nameCombo, addrCombo:addrCombo};
+  let revCombo = null;
+  if(revInput){
+    revCombo = attachCombo(revInput, function(){ return revisionOptions(plmInput.value, nameInput.value); }, {
+      allowCustom: true,
+      customMeta: 'новая ревизия'
+    });
+  }
+  [plmInput, nameInput].forEach(function(inp){
+    inp.addEventListener('change', function(){ syncRevision(true); });
+  });
+  return {plmCombo:plmCombo, nameCombo:nameCombo, addrCombo:addrCombo, revCombo:revCombo};
 }
 
 
@@ -2924,8 +3143,8 @@ function openPlacementForm(opts){
   const remainingStart = isReceipt ? Math.max(0, num(receipt.qty) - receiptProcessed(receipt.receiptId, app.db)) : 0;
   if(isReceipt && remainingStart <= 1e-9){ toast('Поступление уже обработано', 'info'); return; }
   const initialLine = isReceipt
-    ? {plmId:'', name:'', required:remainingStart, fact:remainingStart, address:''}
-    : {plmId:'', name:'', required:1, fact:1, address:''};
+    ? {plmId:'', name:'', required:remainingStart, fact:remainingStart, revision:'', address:''}
+    : {plmId:'', name:'', required:1, fact:1, revision:'', address:''};
   const title = isReceipt ? ('Разместить поступление #' + receipt.receiptId) : 'Внести размещение вручную';
   const subtitle = isReceipt ? (receipt.description + ' · осталось разместить ' + fmtQty(remainingStart) + ' шт.') : 'Строка без #ID будет добавлена в лист «Размещение»';
   const body = '<div id="pl-lines" class="lines">' + placementLineHtml(initialLine) + '</div>' +
@@ -2962,7 +3181,7 @@ function openPlacementForm(opts){
       linesEls().forEach(bindLine);
       root.querySelector('#pl-add-line').addEventListener('click', function(){
         const div = document.createElement('div');
-        div.innerHTML = placementLineHtml(isReceipt ? {plmId:'',name:'',required:'',fact:'',address:''} : {plmId:'',name:'',required:1,fact:1,address:''});
+        div.innerHTML = placementLineHtml(isReceipt ? {plmId:'',name:'',required:'',fact:'',revision:'',address:''} : {plmId:'',name:'',required:1,fact:1,revision:'',address:''});
         const lineEl = div.firstElementChild;
         linesBox.appendChild(lineEl);
         bindLine(lineEl);
@@ -2983,6 +3202,7 @@ function openPlacementForm(opts){
             name: lineEl.querySelector('[data-name]').value.trim(),
             required: num(lineEl.querySelector('[data-required]').value),
             fact: num(lineEl.querySelector('[data-fact]').value),
+            revision: lineEl.querySelector('[data-revision]') ? lineEl.querySelector('[data-revision]').value.trim() : '',
             address: lineEl.querySelector('[data-address]').value.trim()
           };
         });
@@ -3006,7 +3226,7 @@ function openPlacementForm(opts){
             plmId: l.plmId, name: l.name,
             required: l.required,
             fact: l.fact, address: l.address,
-            revision: ''
+            revision: l.revision
           };
         });
         const op = {
@@ -3505,7 +3725,7 @@ function buildPickOp(row, allocations){
   clean.forEach(function(a){ const k = norm(a.addr); needByAddr[k] = (needByAddr[k]||0) + a.qty; });
   Object.keys(needByAddr).forEach(function(k){
     const addr = clean.filter(function(a){ return norm(a.addr) === k; })[0].addr;
-    const av = getAvailability(addr, p.part, '');
+    const av = pickingAvailability(addr, p);
     if(!av.unlimited && av.qty + 1e-9 < needByAddr[k]){
       throw new Error('На адресе ' + addr + ' недостаточно остатка (' + fmtQty(av.qty) + ')');
     }
@@ -3573,7 +3793,7 @@ function asmPickAll(key){
     let left = rem;
     const allocs = [];
     for(let i=0;i<addrs.length && left > 0;i++){
-      const av = getAvailability(addrs[i], p.part, '');
+      const av = pickingAvailability(addrs[i], p);
       if(!av.unlimited && av.qty <= 0) continue;
       const take = av.unlimited ? left : Math.min(left, av.qty);
       if(take > 0){ allocs.push({addr:addrs[i], qty:take}); left -= take; }
@@ -3629,9 +3849,9 @@ function bindMoveForm(){
     }
     renderPage();
   }
-  attachCombo(fromInput, addressOptions, {
-    allowCustom:true, customMeta:'будет отмечен как временный',
-    onSelect:function(o){ if(o.custom && o.value) registerTempAddress(o.value); setAddrState('from', o.value); }
+  attachCombo(fromInput, moveFromAddressOptions, {
+    allowCustom:false,
+    onSelect:function(o){ setAddrState('from', o.value); }
   });
   attachCombo(toInput, addressOptions, {
     allowCustom:true, customMeta:'будет отмечен как временный',
@@ -3639,7 +3859,13 @@ function bindMoveForm(){
   });
   fromInput.addEventListener('change', function(){
     const v = fromInput.value.trim();
-    if(v && !(app.lookups.addresses||[]).some(function(a){ return norm(a)===norm(v); })) registerTempAddress(v);
+    const ok = !v || moveFromAddressOptions().some(function(o){ return norm(o.value) === norm(v); });
+    if(!ok){
+      fromInput.value = '';
+      toast('Выберите адрес из справочника или действующий временный адрес', 'info');
+      setAddrState('from', '');
+      return;
+    }
     setAddrState('from', v);
   });
   toInput.addEventListener('change', function(){
@@ -3918,7 +4144,8 @@ async function loadBom(){
       if(app.serverState) app.serverState.bom = res.bom;
       if(app.db){
         app.db.bom = res.bom;
-        refreshLookups(app.db);
+        recomputeDerived(app.db);
+        try{ renderAll(); }catch(e){}
       }
     }
   }catch(e){ /* BOM догрузится при следующей попытке */ }
@@ -3931,12 +4158,23 @@ function handleConflict(newState, conflictingJournal, opts){
   }
   app.pendingConflict = {newState: newState, version: newState.version};
   const rows = (conflictingJournal || []).slice().reverse();
-  const listHtml = rows.length ? '<div class="table-wrap" style="max-height:260px"><table class="tbl"><thead><tr><th>Когда</th><th>Пользователь</th><th>Операция</th><th>Что изменилось</th></tr></thead><tbody>' +
+  const listHtml = rows.length ? '<div class="table-wrap" style="max-height:360px"><table class="tbl"><thead><tr>' +
+    '<th>Когда</th><th>Пользователь</th><th>Операция</th><th>Действие</th><th>Что</th><th>Сколько</th><th>Где</th><th>Комментарий</th>' +
+    '</tr></thead><tbody>' +
     rows.map(function(j){
-      return '<tr><td class="nowrap small">'+esc(fmtDateTime(j.at))+'</td><td class="small">'+esc(j.user||'')+'</td>' +
-        '<td class="small"><span class="badge">'+esc(j.type)+'</span><div class="muted">'+esc(j.target||'')+'</div></td>' +
-        '<td class="small">'+esc(j.comment||'')+'</td></tr>';
-    }).join('')+'</tbody></table></div>'
+      const dt = journalDetails(j);
+      return '<tr>' +
+        '<td class="nowrap small">' + esc(fmtDateTime(j.at)) + '</td>' +
+        '<td class="small">' + esc(j.user || '') + '</td>' +
+        '<td class="small"><span class="badge">' + esc(j.type) + '</span>' +
+          (j.target ? '<div class="muted">' + esc(j.target) + '</div>' : '') + '</td>' +
+        '<td class="small">' + esc(dt.action || '') + '</td>' +
+        '<td class="small">' + esc(dt.position || '') + '</td>' +
+        '<td class="small nowrap">' + esc(dt.qty || '') + '</td>' +
+        '<td class="small">' + esc(dt.address || '') + '</td>' +
+        '<td class="small muted">' + esc(j.comment || '') + '</td>' +
+        '</tr>';
+    }).join('') + '</tbody></table></div>'
     : '<div class="small muted">Список конфликтующих операций недоступен.</div>';
   const pendingCount = app.pendingOps.length;
   openModal({
