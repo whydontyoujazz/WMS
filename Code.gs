@@ -31,6 +31,9 @@ const JOURNAL_HEADERS = ['Дата/время', 'Пользователь', 'ID 
 
 const SNAPSHOT_CACHE_KEY = 'SKLAD_WMS_SNAPSHOT_V1';
 const SNAPSHOT_CACHE_TTL = 45;
+const BOM_CACHE_KEY = 'SKLAD_WMS_BOM_V1';
+const BOM_CACHE_TTL = 21600;
+const BOM_DIRTY_PROP = 'BOM_CACHE_DIRTY';
 let __ssCache = null;
 let __sheetCache = {};
 
@@ -220,30 +223,158 @@ function snapshotCore_(state) {
   return core;
 }
 
-function saveDataSnapshot_(fullState) {
+function readCachedBom_() {
+  try {
+    const cache = CacheService.getScriptCache();
+    const metaRaw = cache.get(BOM_CACHE_KEY);
+    if (!metaRaw) return null;
+    const meta = JSON.parse(metaRaw);
+    if (!meta || !meta.count) return null;
+    const parts = [];
+    for (let i = 0; i < meta.count; i++) {
+      const part = cache.get(BOM_CACHE_KEY + '_' + i);
+      if (part == null) return null;
+      parts.push(part);
+    }
+    const parsed = JSON.parse(parts.join(''));
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearCachedBom_() {
+  try {
+    const cache = CacheService.getScriptCache();
+    const metaRaw = cache.get(BOM_CACHE_KEY);
+    if (metaRaw) {
+      try {
+        const meta = JSON.parse(metaRaw);
+        if (meta && meta.count) {
+          for (let i = 0; i < meta.count; i++) cache.remove(BOM_CACHE_KEY + '_' + i);
+        }
+      } catch (e) {}
+    }
+    cache.remove(BOM_CACHE_KEY);
+  } catch (e) {}
+}
+
+function writeCachedBom_(bom) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const json = JSON.stringify(Array.isArray(bom) ? bom : []);
+    const size = 40000;
+    const count = Math.ceil(json.length / size);
+    if (count > 100) return false;
+    clearCachedBom_();
+    cache.put(BOM_CACHE_KEY, JSON.stringify({count: count}), BOM_CACHE_TTL);
+    for (let i = 0; i < count; i++) {
+      cache.put(BOM_CACHE_KEY + '_' + i, json.slice(i * size, (i + 1) * size), BOM_CACHE_TTL);
+    }
+    return true;
+  } catch (e) {
+    clearCachedBom_();
+    return false;
+  }
+}
+
+function loadBomFromDataSheet_(ss) {
+  try {
+    const book = ss || ss_();
+    const sh = book.getSheetByName(SH.DATA);
+    if (!sh) return null;
+    const head = sh.getRange(1, 1, 1, 5).getValues()[0] || [];
+    const marker = String(head[0] || '');
+    if (marker !== 'SKLAD_DATA_V1' && marker !== 'SKLAD_DATA_STALE') return null;
+    const bomCount = num_(head[4]) || 0;
+    if (bomCount <= 0) return null;
+    const last = sh.getLastRow();
+    if (last < 3) return null;
+    const rows = Math.min(last - 2, bomCount);
+    if (rows <= 0) return null;
+    const colB = sh.getRange(3, 2, rows, 1).getValues();
+    let json = '';
+    for (let i = 0; i < colB.length; i++) {
+      if (!isBlank_(colB[i][0])) json += String(colB[i][0]);
+    }
+    if (!json) return null;
+    const parsed = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveBomToDataSheet_(bom) {
   try {
     const ss = ss_();
-    const core = snapshotCore_(fullState);
-    const coreChunks = chunkString_(JSON.stringify(core), 45000);
-    const bomChunks = chunkString_(JSON.stringify(fullState.bom || []), 45000);
     let sh = ss.getSheetByName(SH.DATA);
     if (!sh) {
       sh = ss.insertSheet(SH.DATA);
       sh.hideSheet();
       __sheetCache[SH.DATA] = sh;
     }
-    const oldLast = Math.max(sh.getLastRow(), 2);
-    const oldCols = Math.max(sh.getLastColumn(), 2);
-    if (oldLast >= 3) sh.getRange(3, 1, oldLast - 2, oldCols).clearContent();
+    const head = sh.getRange(1, 1, 1, 5).getValues()[0] || [];
+    const markerRaw = String(head[0] || '');
+    const headValid = markerRaw === 'SKLAD_DATA_V1' || markerRaw === 'SKLAD_DATA_STALE';
+    const marker = headValid ? markerRaw : 'SKLAD_DATA_V1';
+    const version = headValid ? (num_(head[1]) || 1) : 1;
+    const coreCount = headValid ? (num_(head[3]) || 0) : 0;
+    const bomChunks = chunkString_(JSON.stringify(Array.isArray(bom) ? bom : []), 45000);
+    const oldLast = sh.getLastRow();
+    if (oldLast >= 3) sh.getRange(3, 2, oldLast - 2, 1).clearContent();
     sh.getRange(1, 1, 1, 5).setValues([[
-      'SKLAD_DATA_V1',
-      fullState.version || 1,
+      marker,
+      version,
       nowIso_(),
-      coreChunks.length,
+      coreCount,
       bomChunks.length
     ]]);
-    if (coreChunks.length) sh.getRange(3, 1, coreChunks.length, 1).setValues(coreChunks.map(function(c) { return [c]; }));
     if (bomChunks.length) sh.getRange(3, 2, bomChunks.length, 1).setValues(bomChunks.map(function(c) { return [c]; }));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function saveDataSnapshot_(fullState, options) {
+  options = options || {};
+  try {
+    const ss = ss_();
+    const core = snapshotCore_(fullState);
+    const coreChunks = chunkString_(JSON.stringify(core), 45000);
+    let sh = ss.getSheetByName(SH.DATA);
+    if (!sh) {
+      sh = ss.insertSheet(SH.DATA);
+      sh.hideSheet();
+      __sheetCache[SH.DATA] = sh;
+    }
+    const head = sh.getRange(1, 1, 1, 5).getValues()[0] || [];
+    const markerRaw = String(head[0] || '');
+    const headValid = markerRaw === 'SKLAD_DATA_V1' || markerRaw === 'SKLAD_DATA_STALE';
+    const existingVersion = headValid ? (num_(head[1]) || 1) : 1;
+    const existingBomCount = headValid ? (num_(head[4]) || 0) : 0;
+    const writeBom = !!options.writeBom || (existingBomCount === 0 && Array.isArray(fullState.bom) && fullState.bom.length > 0);
+    const bomChunks = writeBom ? chunkString_(JSON.stringify(fullState.bom || []), 45000) : null;
+    const bomCount = writeBom ? bomChunks.length : existingBomCount;
+    const oldLast = Math.max(sh.getLastRow(), 2);
+    if (oldLast >= 3) {
+      if (writeBom) {
+        const oldCols = Math.max(sh.getLastColumn(), 2);
+        sh.getRange(3, 1, oldLast - 2, oldCols).clearContent();
+      } else {
+        sh.getRange(3, 1, oldLast - 2, 1).clearContent();
+      }
+    }
+    sh.getRange(1, 1, 1, 5).setValues([[
+      'SKLAD_DATA_V1',
+      fullState.version || existingVersion || 1,
+      nowIso_(),
+      coreChunks.length,
+      bomCount
+    ]]);
+    if (coreChunks.length) sh.getRange(3, 1, coreChunks.length, 1).setValues(coreChunks.map(function(c) { return [c]; }));
+    if (writeBom && bomChunks && bomChunks.length) sh.getRange(3, 2, bomChunks.length, 1).setValues(bomChunks.map(function(c) { return [c]; }));
     return true;
   } catch (e) {
     return false;
@@ -259,7 +390,8 @@ function loadDataSnapshot_(includeBom) {
     const last = sh.getLastRow();
     if (last < 3) return null;
     const n = last - 2;
-    const coreCount = num_(head[3]) || (last - 2);
+    const coreCount = isBlank_(head[3]) ? (last - 2) : num_(head[3]);
+    if (coreCount <= 0) return null;
     const colA = sh.getRange(3, 1, Math.min(n, coreCount), 1).getValues();
     let json = '';
     for (let i = 0; i < colA.length; i++) {
@@ -269,15 +401,8 @@ function loadDataSnapshot_(includeBom) {
     const core = JSON.parse(json);
     core.bomLazy = true;
     if (includeBom) {
-      const bomCount = num_(head[4]) || (last - 2);
-      if (bomCount > 0) {
-        const colB = sh.getRange(3, 2, Math.min(n, bomCount), 1).getValues();
-        let bomJson = '';
-        for (let i = 0; i < colB.length; i++) {
-          if (!isBlank_(colB[i][0])) bomJson += String(colB[i][0]);
-        }
-        if (bomJson) core.bom = JSON.parse(bomJson);
-      }
+      const bom = loadBomFromDataSheet_(ss_());
+      if (Array.isArray(bom)) core.bom = bom;
       if (!Array.isArray(core.bom)) core.bom = [];
     }
     return core;
@@ -287,10 +412,10 @@ function loadDataSnapshot_(includeBom) {
 }
 
 function buildAndSaveSnapshot_() {
-  const tables = readAllTables_({includeStock: false});
+  const tables = readAllTables_({includeStock: false, includeBom: false});
   const wms = readWmsState_();
   const full = buildClientState_(tables, wms);
-  persistState_(full);
+  persistState_(full, {writeBom: false});
   return full;
 }
 
@@ -378,76 +503,10 @@ function tgEscape_(v) {
     .replace(/>/g, '&gt;');
 }
 
-function tgNormalizeUsername_(v) {
-  return String(v || '').trim().replace(/^@+/, '').toLowerCase();
-}
-
-function tgLoadChatMap_() {
-  try {
-    const raw = PropertiesService.getScriptProperties().getProperty('TELEGRAM_CHAT_MAP') || '{}';
-    const obj = JSON.parse(raw);
-    return (obj && typeof obj === 'object') ? obj : {};
-  } catch (e) {
-    return {};
-  }
-}
-
-function tgSaveChatMap_(map) {
-  try {
-    PropertiesService.getScriptProperties().setProperty('TELEGRAM_CHAT_MAP', JSON.stringify(map || {}));
-  } catch (e) {}
-}
-
-function tgRefreshChatMapFromUpdates_() {
-  const token = tgGetToken_();
-  const map = tgLoadChatMap_();
-  if (!token) return map;
-  let offset = 0;
-  try {
-    offset = Number(PropertiesService.getScriptProperties().getProperty('TELEGRAM_UPDATE_OFFSET') || 0) || 0;
-  } catch (e) {}
-  try {
-    const url = 'https://api.telegram.org/bot' + token + '/getUpdates?timeout=0&limit=100' + (offset ? '&offset=' + offset : '');
-    const res = UrlFetchApp.fetch(url, {muteHttpExceptions: true});
-    if (res.getResponseCode() !== 200) {
-      Logger.log('Telegram getUpdates ' + res.getResponseCode() + ': ' + res.getContentText());
-      return map;
-    }
-    const data = JSON.parse(res.getContentText() || '{}');
-    const updates = Array.isArray(data.result) ? data.result : [];
-    let maxId = offset ? offset - 1 : 0;
-    updates.forEach(function(u) {
-      if (u && u.update_id) maxId = Math.max(maxId, Number(u.update_id));
-      const msg = u && (u.message || u.edited_message || (u.callback_query && u.callback_query.message));
-      if (!msg) return;
-      const from = msg.from || {};
-      const chat = msg.chat || {};
-      const uname = tgNormalizeUsername_(from.username || chat.username);
-      const chatId = chat.id != null ? String(chat.id) : '';
-      if (uname && chatId) map[uname] = chatId;
-    });
-    if (updates.length) tgSaveChatMap_(map);
-    if (updates.length && maxId >= 0) {
-      try {
-        PropertiesService.getScriptProperties().setProperty('TELEGRAM_UPDATE_OFFSET', String(maxId + 1));
-      } catch (e) {}
-    }
-  } catch (e) {
-    Logger.log('Telegram getUpdates error: ' + e);
-  }
-  return map;
-}
-
 function tgResolveChatId_(userId) {
   const raw = String(userId || '').trim();
   if (!raw) return '';
-  if (/^-?\d+$/.test(raw)) return raw;
-  const uname = tgNormalizeUsername_(raw);
-  if (!uname) return '';
-  let map = tgLoadChatMap_();
-  if (map[uname]) return String(map[uname]);
-  map = tgRefreshChatMapFromUpdates_();
-  return map[uname] ? String(map[uname]) : '';
+  return /^-?\d+$/.test(raw) ? raw : '';
 }
 
 function tgChatIdsForInitiator_(initiator, tables) {
@@ -540,9 +599,7 @@ function notifyTeamRow_(ss, row, suppliedVals) {
     team ? 'Команда: ' + tgEscape_(team) : '',
     comment ? 'Комментарий: ' + tgEscape_(comment) : ''
   ].filter(Boolean).join('\n');
-  const sent = tgNotifyInitiator_(initiator, lines, {initiatorTelegram: tgGetInitiatorMapCached_(book)});
-  if (sent) props.setProperty(markerKey, hash);
-  return sent;
+  return tgEnqueueMessage_(initiator, lines, markerKey, hash);
 }
 
 function notifyTeamFromJournal_(ss, journalRows) {
@@ -572,7 +629,7 @@ function tgGetInitiatorMapCached_(ss) {
       vals.forEach(function(r) {
         const init = str_(r[0]);
         const tg = str_(r[1]);
-        if (!init || !tg) return;
+        if (!init || !tg || !/^-?\d+$/.test(tg)) return;
         const k = norm_(init);
         if (!map[k]) map[k] = [];
         if (map[k].indexOf(tg) === -1) map[k].push(tg);
@@ -589,33 +646,144 @@ function clearTelegramInitiatorCache() {
   try { CacheService.getScriptCache().remove('REF_INITIATOR_TELEGRAM_MAP'); } catch (e) {}
 }
 
-function deleteTelegramWebhook() {
-  const token = tgGetToken_();
-  if (!token) return;
-  const res = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/deleteWebhook', {
-    method: 'post',
-    muteHttpExceptions: true
-  });
-  Logger.log('deleteWebhook ' + res.getResponseCode() + ': ' + res.getContentText());
+const TG_QUEUE_PROP = 'TELEGRAM_OUTBOX';
+const TG_QUEUE_MAX = 200;
+
+function tgLoadOutbox_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(TG_QUEUE_PROP) || '[]';
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch (e) {
+    return [];
+  }
 }
 
-/** Обновить карту @username → chat_id из входящих сообщений Telegram через getUpdates. */
-function pollTelegramUpdates() {
+function tgSaveOutbox_(arr) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(TG_QUEUE_PROP, JSON.stringify(Array.isArray(arr) ? arr : []));
+  } catch (e) {}
+}
+
+function tgEnqueueMessage_(initiator, text, markerKey, markerHash) {
+  if (!tgGetToken_()) return false;
+  const name = String(initiator || '').trim();
+  const body = String(text || '');
+  if (!name || !body) return false;
+  const props = PropertiesService.getScriptProperties();
+  if (markerKey && markerHash && props.getProperty(markerKey) === markerHash) return false;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log('Telegram queue lock timeout');
+    return false;
+  }
+  try {
+    const queue = tgLoadOutbox_();
+    if (markerKey && markerHash) {
+      if (queue.some(function(j) { return j && j.markerKey === markerKey && j.markerHash === markerHash; })) return true;
+    }
+    queue.push({
+      id: 'tg-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+      initiator: name,
+      text: body,
+      markerKey: markerKey || '',
+      markerHash: markerHash || '',
+      attempts: 0,
+      createdAt: nowIso_()
+    });
+    if (queue.length > TG_QUEUE_MAX) queue.splice(0, queue.length - TG_QUEUE_MAX);
+    tgSaveOutbox_(queue);
+    return true;
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function tgSendQueuedJob_(job) {
+  const name = String(job && job.initiator || '').trim();
+  if (!name) return {ok: false, permanent: true};
+  const tables = {initiatorTelegram: tgGetInitiatorMapCached_(ss_())};
+  const ids = tgChatIdsForInitiator_(name, tables);
+  if (!ids.length) {
+    Logger.log('Telegram: не найден chat_id для инициатора «' + name + '»');
+    return {ok: false, permanent: true};
+  }
+  let sent = false;
+  ids.forEach(function(id) {
+    if (tgSendMessage_(id, job.text)) sent = true;
+    else Logger.log('Telegram: ошибка отправки инициатору «' + name + '» chat_id=' + id);
+  });
+  return {ok: sent, permanent: false};
+}
+
+/** Отправить накопленные Telegram-уведомления. Запускается триггером раз в минуту. */
+function flushTelegramQueue() {
   if (!tgGetToken_()) return;
-  tgRefreshChatMapFromUpdates_();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;
+  let jobs = [];
+  try {
+    jobs = tgLoadOutbox_();
+    if (!jobs.length) return;
+    tgSaveOutbox_([]);
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+  const retry = [];
+  const props = PropertiesService.getScriptProperties();
+  jobs.forEach(function(job) {
+    let res;
+    try {
+      res = tgSendQueuedJob_(job);
+    } catch (e) {
+      Logger.log('Telegram queue send error: ' + e);
+      res = {ok: false, permanent: false};
+    }
+    if (res.ok) {
+      if (job.markerKey && job.markerHash) {
+        try { props.setProperty(job.markerKey, job.markerHash); } catch (e) {}
+      }
+      return;
+    }
+    if (!res.permanent && (num_(job.attempts) || 0) < 2) {
+      job.attempts = (num_(job.attempts) || 0) + 1;
+      retry.push(job);
+    }
+  });
+  if (retry.length) {
+    const lock2 = LockService.getScriptLock();
+    if (lock2.tryLock(10000)) {
+      try {
+        const current = tgLoadOutbox_();
+        tgSaveOutbox_(current.concat(retry).slice(-TG_QUEUE_MAX));
+      } finally {
+        try { lock2.releaseLock(); } catch (e) {}
+      }
+    }
+  }
 }
 
-/** Переключить обновление карты @username → chat_id на периодический опрос (раз в минуту). */
-function installTelegramPollingTrigger() {
-  deleteTelegramWebhook();
+/** Совместимость со старым триггером: теперь опрашивает не Telegram, а очередь отправки. */
+function pollTelegramUpdates() {
+  flushTelegramQueue();
+}
+
+/** Создать/обновить триггер отправки очереди Telegram раз в минуту. */
+function installTelegramQueueTrigger() {
   ScriptApp.getProjectTriggers().forEach(function(t) {
-    if (t.getHandlerFunction() === 'pollTelegramUpdates') ScriptApp.deleteTrigger(t);
+    const fn = t.getHandlerFunction();
+    if (fn === 'pollTelegramUpdates' || fn === 'flushTelegramQueue') ScriptApp.deleteTrigger(t);
   });
-  const tr = ScriptApp.newTrigger('pollTelegramUpdates')
+  const tr = ScriptApp.newTrigger('flushTelegramQueue')
     .timeBased()
     .everyMinutes(1)
     .create();
-  Logger.log('Polling Telegram установлен: ' + tr.getUniqueId());
+  Logger.log('Telegram queue trigger установлен: ' + tr.getUniqueId());
+}
+
+/** Старое имя функции установки триггера. */
+function installTelegramPollingTrigger() {
+  installTelegramQueueTrigger();
 }
 
 function tgLoadReadyRequestsMap_() {
@@ -681,7 +849,6 @@ function checkRequestStatusNotifications(ssArg) {
   const newJson = JSON.stringify(newMap);
   if (oldMap === null || oldJson !== newJson) tgSaveReadyRequestsMap_(newMap);
   if (oldMap === null || !jobs.length) return;
-  const tables = {initiatorTelegram: tgGetInitiatorMapCached_(ss)};
   jobs.forEach(function(job) {
     const rowVals = job.vals;
     const id = String(rowVals[0] || '').trim();
@@ -697,7 +864,7 @@ function checkRequestStatusNotifications(ssArg) {
       team ? 'Команда: ' + tgEscape_(team) : ''
     ].filter(Boolean).join('\n');
     try {
-      tgNotifyInitiator_(job.initiator, lines, tables);
+      tgEnqueueMessage_(job.initiator, lines, '', '');
     } catch (err) {
       Logger.log('Telegram request notify error: ' + err);
     }
@@ -723,12 +890,7 @@ function getFastSnapshot_(force) {
 }
 
 function getBomSnapshot_() {
-  let snap = loadDataSnapshot_(true);
-  if (!snap) {
-    buildAndSaveSnapshot_();
-    snap = loadDataSnapshot_(true);
-  }
-  return (snap && Array.isArray(snap.bom)) ? snap.bom : [];
+  return getBomCached_(ss_(), false);
 }
 
 /* ============================ ЧТЕНИЕ ЛИСТОВ ============================ */
@@ -996,30 +1158,26 @@ function readArchive_(ss) {
 
 function readRefData_(ss) {
   const sh = ss.getSheetByName(SH.REF);
-  if (!sh) return {bom: [], refAddresses: []};
+  if (!sh) return {refAddresses: [], refTeams: [], refInitiators: [], initiatorTelegram: {}};
   const last = sh.getLastRow();
-  if (last < 2) return {bom: [], refAddresses: []};
-  const gVals = sh.getRange(2, 7, last - 1, 1).getValues();
-  const cdeVals = sh.getRange(2, 3, last - 1, 3).getValues();
-  const vaVals = sh.getRange(2, 22, last - 1, 6).getValues();
+  if (last < 2) return {refAddresses: [], refTeams: [], refInitiators: [], initiatorTelegram: {}};
+  const cgVals = sh.getRange(2, 3, last - 1, 5).getValues();
   const refAddresses = [];
   const seenAddr = {};
-  for (let i = 0; i < gVals.length; i++) {
-    const a = str_(gVals[i][0]);
-    if (a && !seenAddr[norm_(a)]) {
-      seenAddr[norm_(a)] = true;
-      refAddresses.push(a);
-    }
-  }
   const refTeams = [];
   const refInitiators = [];
   const seenTeam = {}, seenInit = {};
   const initiatorTelegram = {};
-  for (let i = 0; i < cdeVals.length; i++) {
-    const r = cdeVals[i];
+  for (let i = 0; i < cgVals.length; i++) {
+    const r = cgVals[i];
     const team = str_(r[0]);
     const init = str_(r[1]);
     const tg = str_(r[2]);
+    const address = str_(r[4]);
+    if (address && !seenAddr[norm_(address)]) {
+      seenAddr[norm_(address)] = true;
+      refAddresses.push(address);
+    }
     if (team && !seenTeam[norm_(team)]) {
       seenTeam[norm_(team)] = true;
       refTeams.push(team);
@@ -1028,12 +1186,26 @@ function readRefData_(ss) {
       seenInit[norm_(init)] = true;
       refInitiators.push(init);
     }
-    if (init && tg) {
+    if (init && tg && /^-?\d+$/.test(tg)) {
       const k = norm_(init);
       if (!initiatorTelegram[k]) initiatorTelegram[k] = [];
       if (initiatorTelegram[k].indexOf(tg) === -1) initiatorTelegram[k].push(tg);
     }
   }
+  return {
+    refAddresses: refAddresses,
+    refTeams: refTeams,
+    refInitiators: refInitiators,
+    initiatorTelegram: initiatorTelegram
+  };
+}
+
+function readBomFromRef_(ss) {
+  const sh = (ss || ss_()).getSheetByName(SH.REF);
+  if (!sh) return [];
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  const vaVals = sh.getRange(2, 22, last - 1, 6).getValues();
   const bom = [];
   for (let i = 0; i < vaVals.length; i++) {
     const r = vaVals[i];
@@ -1048,13 +1220,37 @@ function readRefData_(ss) {
       type: str_(r[5])
     });
   }
-  return {
-    bom: bom,
-    refAddresses: refAddresses,
-    refTeams: refTeams,
-    refInitiators: refInitiators,
-    initiatorTelegram: initiatorTelegram
-  };
+  return bom;
+}
+
+function getBomCached_(ss, force) {
+  const book = ss || ss_();
+  let mustRefresh = !!force;
+  if (!mustRefresh) {
+    try {
+      if (PropertiesService.getScriptProperties().getProperty(BOM_DIRTY_PROP) === '1') mustRefresh = true;
+    } catch (e) {}
+  }
+  if (!mustRefresh) {
+    const cached = readCachedBom_();
+    if (cached) return cached;
+    const fromData = loadBomFromDataSheet_(book);
+    if (fromData) {
+      writeCachedBom_(fromData);
+      return fromData;
+    }
+  }
+  const bom = readBomFromRef_(book);
+  writeCachedBom_(bom);
+  saveBomToDataSheet_(bom);
+  try { PropertiesService.getScriptProperties().deleteProperty(BOM_DIRTY_PROP); } catch (e) {}
+  return bom;
+}
+
+/** Принудительно перечитать Справочник!V:AA и обновить кэш BOM. */
+function rebuildBomCache() {
+  const bom = getBomCached_(ss_(), true);
+  Logger.log('BOM cache rebuilt: ' + bom.length);
 }
 
 function readTeamSheet_(ss) {
@@ -1231,7 +1427,7 @@ function readAllTables_(options) {
     moves: readMoves_(ss),
     stock: opts.includeStock ? readStock_(ss) : [],
     archive: readArchive_(ss),
-    bom: ref.bom,
+    bom: opts.includeBom ? getBomCached_(ss, false) : [],
     refAddresses: ref.refAddresses,
     refTeams: ref.refTeams || [],
     refInitiators: ref.refInitiators || [],
@@ -1448,10 +1644,10 @@ function journalDetailsFromOp_(op, before, after) {
     position = text(f.name || f.plmId || bf.name || bf.plmId) || ('строка ' + op.row);
     qty = qtyText(f.fact !== undefined ? f.fact : bf.fact);
     address = text(f.address !== undefined ? f.address : bf.address);
-  } else if (type === 'receipt_crossdock') {
+  } else if (type === 'receipt_crossdock' || type === 'receipt_crossdock_update') {
     action = 'Кросс-докинг';
-    const desc = text(op.description) || text(after && after.values && after.values[2]);
-    position = desc || ('#' + text(op.receiptId));
+    const desc = text(op.description) || text(after && after.description) || text(after && after.values && after.values[2]);
+    position = desc || ('#' + text(op.receiptId || (after && after.id)));
     qty = qtyText(op.qty);
   } else if (type === 'move_add') {
     action = 'Перемещение';
@@ -1583,8 +1779,12 @@ function validateOps_(tables, ops) {
     crossdock: tables.crossdock.map(function(x) { return Object.assign({}, x); }),
     moves: tables.moves.map(function(x) { return Object.assign({}, x); }),
     archive: tables.archive.map(function(x) { return Object.assign({}, x); }),
-    avail: buildAvail_(tables.stock)
+    avail: null
   };
+  function simAvail() {
+    if (!sim.avail) sim.avail = buildAvail_(tables.stock || []);
+    return sim.avail;
+  }
 
   for (let oi = 0; oi < ops.length; oi++) {
     const op = ops[oi] || {};
@@ -1649,10 +1849,6 @@ function validateOps_(tables, ops) {
         if (!r) { errors.push(label + ': поступление #' + receiptId + ' не найдено'); continue; }
         const qty = num_(op.qty);
         if (qty <= 0) { errors.push(label + ': количество должно быть больше 0'); continue; }
-        const processed = processedForReceipt_(sim.placements, sim.crossdock, receiptId);
-        if (processed + qty > num_(r.qty) + 1e-9) {
-          errors.push(label + ': количество превышает остаток поступления (осталось ' + Math.max(0, num_(r.qty) - processed) + ')');
-        }
         sim.crossdock.push({
           row: nextFreeRowFrom_(sim.crossdock),
           date: toDateStr_(op.date || todayStr_()),
@@ -1673,8 +1869,8 @@ function validateOps_(tables, ops) {
         if (from === to) { errors.push(label + ': «Откуда» и «Куда» совпадают'); continue; }
         if (!code && !name) { errors.push(label + ': нужен код материала или наименование'); continue; }
         if (qty <= 0) { errors.push(label + ': количество должно быть больше 0'); continue; }
-        if (!consumeAvail_(sim.avail, from, code, name, qty)) {
-          const found = availForItem_(sim.avail, from, code, name);
+        if (!consumeAvail_(simAvail(), from, code, name, qty)) {
+          const found = availForItem_(simAvail(), from, code, name);
           errors.push(label + ': на адресе ' + from + ' недостаточно остатка (доступно ' + found.qty + ')');
           continue;
         }
@@ -1786,6 +1982,12 @@ function applyOps_(ss, ops, tables, user, batchId) {
     lastRows[key] += count;
     return start;
   }
+  function tableRow_(list, rowNo) {
+    for (let i = 0; i < (list || []).length; i++) {
+      if (Number(list[i].row) === Number(rowNo)) return list[i];
+    }
+    return null;
+  }
   for (let oi = 0; oi < ops.length; oi++) {
     const op = ops[oi] || {};
     const before = {};
@@ -1812,6 +2014,14 @@ function applyOps_(ss, ops, tables, user, batchId) {
         ];
       });
       sh.getRange(start, 1, rows.length, 9).setValues(rows);
+      for (let ri = 0; ri < rows.length; ri++) {
+        const rv = rows[ri];
+        tables.placements.push({
+          row: start + ri, id: str_(rv[0]), date: toDateStr_(rv[1]),
+          purchaseDesc: str_(rv[2]), plmId: str_(rv[3]), name: str_(rv[4]),
+          required: num_(rv[5]), fact: num_(rv[6]), address: str_(rv[7]), revision: str_(rv[8])
+        });
+      }
       target = 'Размещение!' + start + (rows.length > 1 ? '–' + (start + rows.length - 1) : '');
       after = {sheet: SH.PLACEMENT, startRow: start, count: rows.length};
       if (!comment) comment = 'Добавлено строк размещения: ' + rows.length + (receiptId ? ' (поступление #' + receiptId + ')' : ' (вручную)');
@@ -1835,6 +2045,15 @@ function applyOps_(ss, ops, tables, user, batchId) {
         curRev
       ];
       sh.getRange(rowNo, 4, 1, 6).setValues([rowVals]);
+      const plcRow = tableRow_(tables.placements, rowNo);
+      if (plcRow) {
+        plcRow.plmId = rowVals[0];
+        plcRow.name = rowVals[1];
+        plcRow.required = rowVals[2];
+        plcRow.fact = rowVals[3];
+        plcRow.address = rowVals[4];
+        plcRow.revision = rowVals[5];
+      }
       target = 'Размещение!' + op.row;
       before.sheet = SH.PLACEMENT;
       before.row = rowNo;
@@ -1860,6 +2079,10 @@ function applyOps_(ss, ops, tables, user, batchId) {
       sh.getRange(start, 1, 1, 7).setValues([[
         dateStrToDate_(dateStr), r.receiptId, r.description, num_(op.qty), r.team, r.initiator, String(op.comment || '').trim()
       ]]);
+      tables.crossdock.push({
+        row: start, date: dateStr, id: r.receiptId, description: r.description,
+        qty: num_(op.qty), team: r.team, initiator: r.initiator, comment: String(op.comment || '').trim()
+      });
       target = 'В команду!' + start;
       after = {sheet: SH.TEAM, row: start, values: [dateStr, r.receiptId, r.description, num_(op.qty), r.team, r.initiator, String(op.comment || '').trim()]};
       if (!comment) comment = 'Кросс-докинг #' + r.receiptId + ': ' + num_(op.qty) + ' шт. → ' + r.team;
@@ -1871,6 +2094,10 @@ function applyOps_(ss, ops, tables, user, batchId) {
       sh.getRange(start, 1, 1, 6).setValues([[
         String(op.from || '').trim(), String(op.code || '').trim(), String(op.name || '').trim(), num_(op.qty), String(op.to || '').trim(), rev
       ]]);
+      tables.moves.push({
+        row: start, from: String(op.from || '').trim(), code: String(op.code || '').trim(),
+        name: String(op.name || '').trim(), qty: num_(op.qty), to: String(op.to || '').trim(), revision: rev
+      });
       target = 'Перемещение!' + start;
       after = {sheet: SH.MOVE, row: start, values: [String(op.from || '').trim(), String(op.code || '').trim(), String(op.name || '').trim(), num_(op.qty), String(op.to || '').trim(), rev]};
       if (!comment) comment = 'Перемещение: ' + op.from + ' → ' + op.to + ', ' + num_(op.qty) + ' шт.';
@@ -1886,6 +2113,11 @@ function applyOps_(ss, ops, tables, user, batchId) {
       const oldFact = num_(bf.fact);
       const oldPicked = String(bf.picked || '');
       sh.getRange(rowNo, 6, 1, 2).setValues([[num_(op.fact), String(op.picked || '').trim()]]);
+      const pickRow = tableRow_(tables.picking, rowNo);
+      if (pickRow) {
+        pickRow.fact = num_(op.fact);
+        pickRow.picked = String(op.picked || '').trim();
+      }
       target = 'Отбор!' + rowNo;
       before.sheet = SH.PICKING;
       before.row = rowNo;
@@ -1904,6 +2136,8 @@ function applyOps_(ss, ops, tables, user, batchId) {
       const partName = rowPart || rowNode || String(op.part || '').trim();
       const bf = op.before || {};
       sh.getRange(rowNo, 6).setValue(num_(op.req));
+      const pickHead = tableRow_(tables.picking, rowNo);
+      if (pickHead) pickHead.fact = num_(op.req);
       target = 'Отбор!' + rowNo;
       before.sheet = SH.PICKING;
       before.row = rowNo;
@@ -1933,6 +2167,14 @@ function applyOps_(ss, ops, tables, user, batchId) {
       }
       const start = nextStart('picking', sh, 8, rows.length);
       sh.getRange(start, 1, rows.length, 8).setValues(rows);
+      for (let ri = 0; ri < rows.length; ri++) {
+        const rv = rows[ri];
+        tables.picking.push({
+          row: start + ri, id: str_(rv[0]), date: rv[1] ? toDateStr_(rv[1]) : '',
+          node: str_(rv[2]), part: str_(rv[3]), req: num_(rv[4]), fact: num_(rv[5]),
+          picked: str_(rv[6]), revision: str_(rv[7]), plmId: '', team: '', initiator: ''
+        });
+      }
       target = 'Отбор!' + start + '–' + (start + rows.length - 1);
       after = {sheet: SH.PICKING, startRow: start, count: rows.length, kind: kind, orderId: id};
       if (!comment) comment = 'Создан отбор по заказу #' + id + (kind === 'assembly' ? ' (узел ' + order.node + ')' : '') + ': ' + rows.length + ' строк(и)';
@@ -1956,6 +2198,14 @@ function applyOps_(ss, ops, tables, user, batchId) {
         return row;
       });
       sh.getRange(start, 1, rows.length, maxCol).setValues(rows);
+      for (let ri = 0; ri < rows.length; ri++) {
+        const rv = rows[ri];
+        tables.picking.push({
+          row: start + ri, id: 'РУЧНОЙ', date: toDateStr_(rv[1]), node: '',
+          part: str_(rv[3]), req: 0, fact: num_(rv[5]), picked: str_(rv[6]), revision: '',
+          plmId: str_(rv[cols.plmId - 1]), team: str_(rv[cols.team - 1]), initiator: str_(rv[cols.initiator - 1])
+        });
+      }
       target = 'Отбор!' + start + '–' + (start + rows.length - 1);
       after = {sheet: SH.PICKING, startRow: start, count: rows.length, kind: 'manual', maxCol: maxCol};
       if (!comment) comment = 'Ручной отбор: ' + rows.length + ' строк(и)';
@@ -1971,6 +2221,10 @@ function applyOps_(ss, ops, tables, user, batchId) {
       const beforeRows = rows.map(function(r) { return {row: Number(r), value: String(op.from || '').trim()}; });
       const afterRows = rows.map(function(r) { return {row: Number(r), value: toVal}; });
       writeColumnValues_(sh, 1, afterRows);
+      for (let ri = 0; ri < rows.length; ri++) {
+        const archRow = tableRow_(tables.archive, rows[ri]);
+        if (archRow) archRow.address = toVal;
+      }
       target = 'СКЛАД (архив)!' + rows.join(',');
       before = {sheet: SH.ARCHIVE, rows: beforeRows};
       after = {sheet: SH.ARCHIVE, rows: afterRows, names: rowNames};
@@ -1992,6 +2246,13 @@ function applyOps_(ss, ops, tables, user, batchId) {
         String(op.comment || '').trim()
       ];
       sh.getRange(start, 1, 1, ASSET_HEADERS.length).setValues([vals]);
+      tables.assets.push({
+        row: start, date: toDateStr_(vals[0]), user: user, id: String(op.docId || '').trim(),
+        plmId: String(op.plmId || '').trim(), name: String(op.name || '').trim(),
+        desc: String(op.desc || '').trim(), qty: num_(op.qty), source: String(op.source || '').trim(),
+        team: String(op.team || '').trim(), address: String(op.address || '').trim(),
+        comment: String(op.comment || '').trim()
+      });
       target = '_ASSETS!' + start;
       after = {sheet: SH.ASSETS, row: start, values: vals.slice(1)};
       if (!comment) comment = 'Основное средство: ' + (op.name || op.plmId || op.desc || '') + ', ' + num_(op.qty) + ' шт.';
@@ -2099,38 +2360,36 @@ function migrateCrossdock_(ss, user, batchId) {
 
 /* ============================ СНИМОК СОСТОЯНИЯ ============================ */
 
-function persistState_(state) {
+function persistState_(state, options) {
+  options = options || {};
   const sh = sheet_(SH.STATE);
   writeWmsHeaderFast_(state.version || 1, state.tempAddresses || [], !!state.crossdockMigrated);
   if (sh) {
     const oldLast = sh.getLastRow();
     if (oldLast >= 3) sh.getRange(3, 1, oldLast - 2, 1).clearContent();
   }
-  saveDataSnapshot_(state);
+  saveDataSnapshot_(state, {writeBom: !!options.writeBom});
   clearCachedState_();
 }
 
 
 /* ============================ SYNC ============================ */
 
-function refreshTablesAfterOps_(ss, tables, ops, migrated) {
-  let pick = !!migrated, place = false, move = false, team = !!migrated, archive = false, assets = false;
-  (ops || []).forEach(function(op) {
-    const t = String(op && op.type || '');
-    if (t.indexOf('picking_') === 0) pick = true;
-    else if (t === 'placement_add' || t === 'placement_update') place = true;
-    else if (t === 'move_add') move = true;
-    else if (t === 'receipt_crossdock') team = true;
-    else if (t === 'archive_rows_address') archive = true;
-    else if (t === 'asset_anchor_add') assets = true;
+function opsNeedStock_(ops) {
+  return (ops || []).some(function(op) { return op && op.type === 'move_add'; });
+}
+
+function opsNeedBom_(ops) {
+  return (ops || []).some(function(op) {
+    return op && op.type === 'picking_add_block' && op.kind !== 'single';
   });
-  if (place) tables.placements = readPlacements_(ss);
-  if (pick) tables.picking = readPicking_(ss);
-  if (move) tables.moves = readMoves_(ss);
-  if (team) tables.crossdock = readTeamSheet_(ss);
-  if (archive) tables.archive = readArchive_(ss);
-  if (assets) tables.assets = readAssetsSheet_(ss);
-  return tables;
+}
+
+function opsAffectRequestStatus_(ops, migrated) {
+  if (migrated > 0) return true;
+  return (ops || []).some(function(op) {
+    return op && String(op.type || '').indexOf('picking_') === 0;
+  });
 }
 
 function syncAction_(payload) {
@@ -2159,7 +2418,9 @@ function syncAction_(payload) {
     const ops = Array.isArray(payload.ops) ? payload.ops : [];
     const tempAddresses = Array.isArray(payload.tempAddresses) ? payload.tempAddresses : (wms.tempAddresses || []);
     const crossdockMigrated = !!wms.crossdockMigrated;
-    const tables = readAllTables_({includeStock: true});
+    const needStock = opsNeedStock_(ops);
+    const needBom = opsNeedBom_(ops);
+    const tables = readAllTables_({includeStock: needStock, includeBom: needBom});
     const currentState = function() { return snapshotCore_(buildClientState_(tables, wms)); };
     // Валидация клиентских операций до записи
     const errors = validateOps_(tables, ops);
@@ -2175,6 +2436,10 @@ function syncAction_(payload) {
       const mig = migrateCrossdock_(ss, user, batchId);
       migrated = mig.count;
       Array.prototype.push.apply(journalRows, mig.journalRows);
+      if (migrated > 0) {
+        tables.picking = readPicking_(ss);
+        tables.crossdock = readTeamSheet_(ss);
+      }
     }
     if (!ops.length && !migrated) {
       return {ok: true, state: currentState(), version: currentVersion, applied: 0, message: 'Нет изменений для синхронизации'};
@@ -2183,21 +2448,20 @@ function syncAction_(payload) {
     Array.prototype.push.apply(journalRows, applied.journalRows);
     appendJournalRows_(ss, journalRows);
     SpreadsheetApp.flush();
-    refreshTablesAfterOps_(ss, tables, ops, migrated > 0);
     const full = buildClientState_(tables, {
       version: newVersion,
       updatedAt: nowIso_(),
       tempAddresses: tempAddresses,
       crossdockMigrated: true
     });
-    persistState_(full);
+    persistState_(full, {writeBom: false});
     try {
       notifyTeamFromJournal_(ss, applied.journalRows);
     } catch (e) {
       Logger.log('Telegram team notify error: ' + e);
     }
     try {
-      checkRequestStatusNotifications();
+      if (opsAffectRequestStatus_(ops, migrated)) checkRequestStatusNotifications();
     } catch (e) {
       Logger.log('Telegram status check error: ' + e);
     }
@@ -2292,6 +2556,12 @@ function reverseJournalEntry_(ss, entry, curUser) {
     const row = Number(after.row || 0);
     if (row) clearRangeValues_(s, row, 1, 1, 7);
     return {summary: 'Удалена строка «В команду» ' + row};
+  }
+  if (type === 'receipt_crossdock_update') {
+    const s = sh(SH.TEAM);
+    const row = Number(after.row || before.row || 0);
+    if (row) s.getRange(row, 4).setValue(num_(before.qty));
+    return {summary: 'Восстановлено количество «В команду» строка ' + row + ': ' + num_(before.qty)};
   }
   if (type === 'move_add') {
     const s = sh(SH.MOVE);
@@ -2542,6 +2812,15 @@ function onRequestEdit(e) {
     if (!e || !e.range) return;
     const sh = e.range.getSheet();
     const sheetName = sh.getName();
+    if (sheetName === SH.REF) {
+      const fc = e.range.getColumn();
+      const lc = e.range.getLastColumn();
+      if (fc <= 27 && lc >= 22) {
+        try { PropertiesService.getScriptProperties().setProperty(BOM_DIRTY_PROP, '1'); } catch (err) {}
+        clearCachedBom_();
+      }
+      return;
+    }
     if (sheetName !== SH.REQ && sheetName !== SH.PICKING && sheetName !== SH.TEAM) return;
 
     if (sheetName === SH.TEAM) {
