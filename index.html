@@ -26,6 +26,16 @@ a{color:var(--accent);text-decoration:none}
 .brand-sub{font-size:11px;color:#98a2b3;margin-top:2px}
 .nav{padding:12px 10px;display:flex;flex-direction:column;gap:2px;overflow:auto;flex:1}
 .nav-btn{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:10px 12px;border:0;border-radius:8px;background:transparent;color:#d0d5dd;text-align:left;font-weight:500}
+.nav-btn[data-page="search"]{justify-content:center}
+.search-page .search-input{font-size:16px;min-height:44px}
+.search-cat-title{display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;margin:0;cursor:pointer;user-select:none;list-style:none}
+.search-cat-title::-webkit-details-marker{display:none}
+.search-cat-title::before{content:'▸';font-size:12px;color:#667085;flex:0 0 auto}
+details.search-cat[open] > .search-cat-title::before{content:'▾'}
+.search-cat-title .badge{font-weight:600}
+details.search-cat:not([open]) > .search-cat-body{display:none}
+.search-cat-body{padding-top:10px}
+.search-cat-body .table-wrap:last-child,.search-cat-body .empty:last-child{margin-bottom:0}
 .nav-btn:hover{background:rgba(255,255,255,.07);color:#fff}
 .nav-btn.active{background:#1f6feb;color:#fff}
 .nav-count{font-size:11px;background:rgba(255,255,255,.14);padding:1px 7px;border-radius:99px;color:#fff;min-width:22px;text-align:center}
@@ -296,7 +306,7 @@ const app = {
     pickingMode: 'wave', waveAddr: null, selectedWave: {}, selectedAsm: null, hideDone: true, showAllAsms: false,
     receiptFilter: 'need', receiptSearch: '', placementFilter: 'open', placementHistoryFilter: 'receipt', placementSearch: '',
     shipmentSearch: '', shipmentKind: 'assembly', moveSearch: '', journalOpen: {}, journalFilter: 'all', assetSearch: '',
-    moveFrom: '', moveTo: '', moveStage: []
+    moveFrom: '', moveTo: '', moveStage: [], globalSearch: ''
   },
   modal: null
 };
@@ -1198,6 +1208,18 @@ function applyLocalOp(db, op, skipDerived){
       initiator: str(r.initiator),
       comment: str(op.comment || '')
     });
+  } else if(op.type === 'receipt_crossdock_update'){
+    const idx = (db.crossdock || []).findIndex(function(x){ return Number(x.row) === Number(op.row); });
+    if(idx === -1) throw new Error('Строка «В команду» не найдена');
+    const qty = num(op.qty);
+    if(qty < 0) throw new Error('Количество не может быть отрицательным');
+    if(qty === 0){
+      const removedRow = Number(db.crossdock[idx].row);
+      db.crossdock.splice(idx, 1);
+      db.crossdock.forEach(function(c){ if(Number(c.row) > removedRow) c.row = Number(c.row) - 1; });
+    } else {
+      db.crossdock[idx].qty = qty;
+    }
   } else if(op.type === 'move_add'){
     db.moves.push({
       row: nextRow(db.moves),
@@ -1306,6 +1328,12 @@ function validateLocalOp(db, op){
     if(!r) throw new Error('Поступление не найдено');
     const qty = num(op.qty);
     if(qty <= 0) throw new Error('Количество должно быть больше 0');
+  } else if(op.type === 'receipt_crossdock_update'){
+    const c = (db.crossdock || []).filter(function(x){ return Number(x.row) === Number(op.row); })[0];
+    if(!c) throw new Error('Строка «В команду» не найдена');
+    if(op.receiptId && str(c.id) !== str(op.receiptId)) throw new Error('Строка «В команду» не соответствует поступлению');
+    const qty = num(op.qty);
+    if(qty < 0) throw new Error('Количество не может быть отрицательным');
   } else if(op.type === 'move_add'){
     const qty = num(op.qty);
     if(!str(op.from) || !str(op.to)) throw new Error('Нужны «Откуда» и «Куда»');
@@ -1383,12 +1411,12 @@ function savePending(){
   }catch(e){ /* localStorage can be unavailable */ }
 }
 
-function opAffectsStock(op){
-  const t = str(op && op.type);
-  return t === 'placement_add' || t === 'placement_update' || t === 'move_add' ||
-    t === 'picking_update' || t === 'picking_header_complete' || t === 'picking_manual_add' ||
-    t === 'archive_rows_address';
-}
+  function opAffectsStock(op){
+    const t = str(op && op.type);
+    return t === 'placement_add' || t === 'placement_update' || t === 'move_add' ||
+      t === 'picking_update' || t === 'picking_header_complete' || t === 'picking_manual_add' ||
+      t === 'archive_rows_address' || t === 'receipt_crossdock' || t === 'receipt_crossdock_update';
+  }
 function applyPendingOps(db, ops){
   const applied = [], failed = [];
   for(let i=0;i<ops.length;i++){
@@ -1442,7 +1470,7 @@ function enqueueOps(ops, opts){
 
 /* ============ КАРКАС И НАВИГАЦИЯ ============ */
 const PAGE_TITLES = {
-  shipment: 'План отгрузки', picking: 'Отбор', receipts: 'План приёмки',
+  search: 'Поиск', shipment: 'План отгрузки', picking: 'Отбор', receipts: 'План приёмки',
   placements: 'Размещение', moves: 'Перемещение', assets: 'Основные средства', journal: 'Журнал операций'
 };
 
@@ -1459,6 +1487,7 @@ function needReceiptsCount(){
 }
 function renderNav(){
   const items = [
+    {id:'search', label:'🔍', title:'Поиск'},
     {id:'receipts', label:'План приёмки'},
     {id:'placements', label:'Размещение'},
     {id:'shipment', label:'План отгрузки'},
@@ -1469,7 +1498,7 @@ function renderNav(){
   ];
   const tempList = tempReminderAddresses();
   el('nav').innerHTML = items.map(function(it){
-    return '<button type="button" class="nav-btn'+(app.page===it.id?' active':'')+'" data-page="'+it.id+'">'+
+    return '<button type="button" class="nav-btn'+(app.page===it.id?' active':'')+'" data-page="'+it.id+'"'+(it.title?' title="'+esc(it.title)+'" aria-label="'+esc(it.title)+'"':'')+'>'+
       '<span>'+esc(it.label)+'</span></button>';
   }).join('') +
     (tempList.length ? '<button type="button" class="nav-btn" data-act="temp-addresses" style="color:#fdb022"><span>Временные адреса</span></button>' : '');
@@ -1510,7 +1539,8 @@ function openTempAddressesModal(){
 function renderPage(){
   const c = el('content');
   if(!app.db){ renderLoadingShell(); return; }
-  if(app.page === 'shipment') c.innerHTML = renderShipment();
+  if(app.page === 'search') c.innerHTML = renderSearchPage();
+  else if(app.page === 'shipment') c.innerHTML = renderShipment();
   else if(app.page === 'picking') c.innerHTML = renderPicking();
   else if(app.page === 'receipts') c.innerHTML = renderReceipts();
   else if(app.page === 'placements') c.innerHTML = renderPlacements();
@@ -2368,7 +2398,7 @@ function receiptsResultsHtml(){
       t += '<tr><td class="nowrap">'+esc(fmtDate(c.date))+'</td>' +
         '<td class="nowrap">'+(c.id ? '<b>#'+esc(c.id)+'</b>' : '<span class="muted">—</span>')+'</td>' +
         '<td><div style="font-weight:600;word-break:break-word;max-width:460px">'+esc(c.description)+'</div></td>' +
-        '<td class="num">'+fmtQty(curQty)+'</td>' +
+        '<td class="num"><input class="input" type="number" min="0" step="1" value="'+curQty+'" data-crossdock-qty data-row="'+esc(c.row)+'" aria-label="Количество в команду" style="width:84px;text-align:center;margin-left:auto"></td>' +
         '<td>'+esc(c.team||'—')+'</td>' +
         '<td>'+esc(c.initiator||'—')+'</td>' +
         '<td><div class="small muted" style="max-width:220px;word-break:break-word">'+esc(c.comment||'')+'</div></td></tr>';
@@ -2403,6 +2433,265 @@ function renderReceiptsResultsOnly(){
   if(!box) return;
   box.innerHTML = receiptsResultsHtml();
   if(typeof enhanceMobileTables === 'function') enhanceMobileTables();
+}
+
+/* ============ ПОИСК ============ */
+function searchNorm(s){ return norm(s).replace(/ё/g, 'е'); }
+
+function searchTokens(query){
+  return searchNorm(query).split(/\s+/).filter(Boolean);
+}
+
+function searchMatch(tokens, values){
+  if(!tokens.length) return true;
+  const hay = searchNorm(values.filter(function(v){ return v != null && v !== ''; }).join(' '));
+  if(!hay) return false;
+  for(let i=0;i<tokens.length;i++){
+    if(hay.indexOf(tokens[i]) === -1) return false;
+  }
+  return true;
+}
+
+function searchListState(){
+  const lk = app.lookups || {};
+  const byStockAddr = new Map();
+  (app.db.stock || []).forEach(function(s){
+    const a = norm(s.address);
+    if(!a) return;
+    let arr = byStockAddr.get(a); if(!arr){ arr = []; byStockAddr.set(a, arr); }
+    arr.push(s);
+  });
+  return {lookups:lk, stockByAddr:byStockAddr};
+}
+
+function receiptStatsForSearch(id){
+  const db = app.db || {};
+  const rid = str(id);
+  const r = (db.receipts || []).filter(function(x){ return str(x.receiptId) === rid; })[0];
+  const placements = (db.placements || []).filter(function(p){ return str(p.id) === rid; });
+  const cross = (db.crossdock || []).filter(function(c){ return str(c.id) === rid; });
+  return {receipt:r, placements:placements, crossdock:cross};
+}
+
+function searchForEntity(query){
+  const db = app.db || {};
+  const tokens = searchTokens(query);
+  const res = {
+    query: str(query).trim(),
+    tokens: tokens,
+    categories: [],
+    total: 0
+  };
+  if(!tokens.length) return res;
+  const add = function(key, title, count, html, hint){
+    if(count > 0) res.categories.push({key:key, title:title, count:count, html:html, hint:hint || ''});
+  };
+
+  // 1. План отгрузки / Запросы
+  const reqs = (db.requests || []).filter(function(o){
+    if(o.assembly) return searchMatch(tokens, [o.id, o.date, o.assembly, o.team, o.initiator, o.status, o.availability]);
+    return searchMatch(tokens, [o.id, o.date, o.singleItem, o.team, o.initiator, o.status, o.availability]);
+  });
+  if(reqs.length){
+    const rows = reqs.slice(0, 120).map(function(o){
+      const done = isDoneOrder(o);
+      const block = findOrderBlock(o);
+      const title = o.assembly || o.singleItem || '—';
+      return '<tr><td class="nowrap"><b>#'+esc(o.id)+'</b></td><td class="nowrap">'+esc(fmtDate(o.date))+'</td>' +
+        '<td style="word-break:break-word">'+esc(title)+'<div class="small muted">'+esc(o.team||'')+(o.initiator?' · '+esc(o.initiator):'')+'</div></td>' +
+        '<td class="num">'+fmtQty(o.qty)+'</td><td><span class="badge '+(done?'badge-ok':(/ожидает/i.test(o.status)?'badge-warn':'badge-info'))+'">'+esc(o.status||'—')+'</span></td>' +
+        '<td class="nowrap">'+(!done && block ? '<button class="btn btn-sm" type="button" data-act="open-order" data-order="'+esc(o.id)+'" data-kind="'+orderKind(o)+'">Открыть отбор</button>' : (!done ? '<span class="small muted">ещё не в отборе</span>' : ''))+'</td></tr>';
+    }).join('');
+    add('requests', 'Запросы / план отгрузки', reqs.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>#ID</th><th>Дата</th><th>Позиция / узел</th><th class="num">Кол-во</th><th>Статус</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>' +
+      (reqs.length > 120 ? '<div class="small muted mt8">Показано 120 из '+reqs.length+'</div>' : ''));
+  }
+
+  // 2. План приёмки: поступления
+  const recs = (db.receipts || []).filter(function(r){
+    const st = receiptStatsForSearch(r.receiptId);
+    return searchMatch(tokens, [r.receiptId, r.description, r.status, r.supplier, r.team, r.initiator, r.planDate, r.factDate,
+      st.placements.map(function(p){ return [p.plmId,p.name,p.address,p.purchaseDesc].join(' '); }).join(' ')]);
+  });
+  if(recs.length){
+    const rows = recs.slice(0, 120).map(function(r){
+      const st = receiptStatsForSearch(r.receiptId);
+      const processed = receiptProcessed(r.receiptId, db);
+      const remaining = Math.max(0, num(r.qty) - processed);
+      const inTeam = st.crossdock.reduce(function(s,c){ return s + num(c.qty); }, 0);
+      return '<tr><td class="nowrap"><b>#'+esc(r.receiptId)+'</b><div class="small muted">'+esc(fmtDate(r.planDate))+'</div></td>' +
+        '<td style="word-break:break-word">'+esc(r.description||'—')+'</td>' +
+        '<td class="num">'+fmtQty(r.qty)+'</td>' +
+        '<td class="small">'+esc(r.team||'—')+(r.initiator?'<div class="muted">'+esc(r.initiator)+'</div>':'')+'</td>' +
+        '<td class="small">'+fmtQty(processed)+' / '+fmtQty(r.qty)+' шт.<div class="muted">'+(remaining>1e-9?('осталось '+fmtQty(remaining)):'обработано')+'</div>' +
+          (inTeam>0?'<div class="badge badge-ok">в команде: '+fmtQty(inTeam)+'</div>':'')+'</td>' +
+        '<td><span class="badge '+(/доставлено/i.test(r.status)?'badge-warn':'badge-info')+'">'+esc(r.status||'—')+'</span></td></tr>';
+    }).join('');
+    add('receipts', 'В доставке / план приёмки', recs.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>#ID</th><th>Описание</th><th class="num">Кол-во</th><th>Команда / инициатор</th><th>Обработано</th><th>Статус</th></tr></thead><tbody>'+rows+'</tbody></table></div>' +
+      (recs.length > 120 ? '<div class="small muted mt8">Показано 120 из '+recs.length+'</div>' : ''));
+  }
+
+  // 3. В командах / кросс-докинг
+  const cross = (db.crossdock || []).filter(function(c){
+    return searchMatch(tokens, [c.id, c.description, c.team, c.initiator, c.comment, c.date]);
+  });
+  if(cross.length){
+    const rows = cross.slice(0, 120).map(function(c){
+      return '<tr><td class="nowrap">'+esc(fmtDate(c.date))+'</td><td class="nowrap"><b>#'+esc(c.id||'—')+'</b></td>' +
+        '<td style="word-break:break-word">'+esc(c.description||'—')+'</td><td class="num">'+fmtQty(c.qty)+'</td>' +
+        '<td>'+esc(c.team||'—')+'</td><td>'+esc(c.initiator||'—')+'</td><td class="small muted">'+esc(c.comment||'')+'</td></tr>';
+    }).join('');
+    add('crossdock', 'В командах', cross.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>Дата</th><th>#ID</th><th>Описание</th><th class="num">Кол-во</th><th>Команда</th><th>Инициатор</th><th>Комментарий</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
+  }
+
+  // 4. Отбор
+  const blocks = parsePickingBlocks(db.picking);
+  const blockMatches = [];
+  const singleRows = [];
+  blocks.forEach(function(b){
+    const headerMatch = searchMatch(tokens, [b.id, b.node, b.part, b.date, b.type==='assembly' ? 'узел сборка' : 'штучный']);
+    const matchedItems = (b.items || []).filter(function(it){
+      if(searchMatch(tokens, [it.part, it.plmId, it.picked, it.revision, b.id, it.team, it.initiator])) return true;
+      return headerMatch;
+    });
+    if(b.type === 'assembly'){
+      if(headerMatch || matchedItems.length){
+        blockMatches.push({block:b, matched: headerMatch ? (b.items || []) : matchedItems});
+      }
+    } else {
+      (matchedItems.length ? matchedItems : []).forEach(function(it){ singleRows.push({block:b, item:it}); });
+    }
+  });
+  if(blockMatches.length || singleRows.length){
+    let html = '';
+    blockMatches.slice(0, 80).forEach(function(m){
+      const b = m.block, its = b.items || [];
+      const done = its.filter(function(it){ return num(it.req) > 0 && num(it.fact) >= num(it.req); }).length;
+      html += '<div class="addr-group mb8"><div class="addr-head"><span class="addr-name">'+(b.id?'#'+esc(b.id)+' · ':'')+esc(b.node||b.part||'—')+'</span>' +
+        '<span class="badge">'+done+' / '+its.length+' собрано</span><span class="small muted">'+esc(fmtDate(b.date))+'</span>' +
+        '<button class="btn btn-sm" type="button" data-act="open-order" data-order="'+esc(b.id)+'" data-kind="assembly">Открыть отбор</button></div><div class="addr-body">' +
+        its.slice(0, 40).map(function(it){
+          return '<div class="small" style="display:flex;gap:8px;justify-content:space-between"><span>'+esc(it.part||'')+'</span>' +
+            '<span class="nowrap">'+fmtQty(it.fact)+' / '+fmtQty(it.req)+(it.picked?' · '+esc(it.picked):'')+'</span></div>';
+        }).join('') + (its.length > 40 ? '<div class="small muted">… ещё '+(its.length-40)+'</div>' : '') + '</div></div>';
+    });
+    singleRows.slice(0, 120).forEach(function(x){
+      const it = x.item, b = x.block;
+      html += '<div class="small" style="padding:6px 0;border-bottom:1px solid var(--line)"><b>'+(b.id?'#'+esc(b.id)+' · ':'')+'</b>'+esc(it.part||'')+
+        ' <span class="muted">('+fmtQty(it.fact)+' / '+fmtQty(it.req)+(it.picked?' · '+esc(it.picked):'')+')</span></div>';
+    });
+    add('picking', 'Отбор', blockMatches.length + singleRows.length, html);
+  }
+
+  // 5. Размещение
+  const places = (db.placements || []).filter(function(p){
+    return searchMatch(tokens, [p.id, p.purchaseDesc, p.plmId, p.name, p.address, p.revision, p.date]);
+  });
+  if(places.length){
+    const rows = places.slice(0, 120).map(function(p){
+      return '<tr><td class="nowrap"><b>'+(p.id?'#'+esc(p.id):'вручную')+'</b></td><td class="nowrap">'+esc(fmtDate(p.date))+'</td>' +
+        '<td style="word-break:break-word">'+esc(p.purchaseDesc||'—')+'</td>' +
+        '<td><span class="mono small">'+esc(p.plmId||'—')+'</span><div>'+esc(p.name||'')+'</div></td>' +
+        '<td class="num">'+fmtQty(p.fact)+'</td><td>'+esc(p.address||'—')+'</td>' +
+        '<td class="nowrap"><button class="btn btn-sm" type="button" data-act="placement-edit" data-row="'+p.row+'">Изменить</button></td></tr>';
+    }).join('');
+    add('placements', 'Размещение', places.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>#ID</th><th>Дата</th><th>Описание закупки</th><th>PLM ID / наименование</th><th class="num">Факт</th><th>Адрес</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>' +
+      (places.length > 120 ? '<div class="small muted mt8">Показано 120 из '+places.length+'</div>' : ''));
+  }
+
+  // 6. Остатки
+  const stock = (db.stock || []).filter(function(s){
+    return searchMatch(tokens, [s.address, s.code, s.name, s.revision, s.statusRaw]);
+  });
+  if(stock.length){
+    const rows = stock.slice(0, 200).map(function(s){
+      return '<tr><td>'+esc(s.address)+'</td><td><span class="mono small">'+esc(s.code||'—')+'</span></td><td style="word-break:break-word">'+esc(s.name||'')+'</td>' +
+        '<td>'+esc(s.revision||'')+'</td><td class="num">'+fmtQty(s.actual)+'</td><td><span class="badge '+(s.actual>0?'badge-ok':'badge-warn')+'">'+esc(s.statusRaw||'—')+'</span></td></tr>';
+    }).join('');
+    add('stock', 'Остатки', stock.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>Адрес</th><th>Код</th><th>Наименование</th><th>Ревизия</th><th class="num">Актуальный остаток</th><th>Статус</th></tr></thead><tbody>'+rows+'</tbody></table></div>' +
+      (stock.length > 200 ? '<div class="small muted mt8">Показано 200 из '+stock.length+'</div>' : ''));
+  }
+
+  // 7. Перемещения
+  const moves = (db.moves || []).filter(function(m){
+    return searchMatch(tokens, [m.from, m.to, m.code, m.name, m.revision, m.qty]);
+  });
+  if(moves.length){
+    const rows = moves.slice(0, 120).map(function(m){
+      return '<tr><td class="muted">'+m.row+'</td><td>'+esc(m.from)+'</td><td class="mono small">'+esc(m.code||'—')+'</td>' +
+        '<td style="word-break:break-word">'+esc(m.name||'')+'</td><td class="num">'+fmtQty(m.qty)+'</td><td>'+esc(m.to)+'</td></tr>';
+    }).join('');
+    add('moves', 'Перемещения', moves.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>Стр.</th><th>Откуда</th><th>Код</th><th>Наименование</th><th class="num">Кол-во</th><th>Куда</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
+  }
+
+  // 8. Архив
+  const arch = (db.archive || []).filter(function(a){
+    return searchMatch(tokens, [a.address, a.code, a.name, a.revision]);
+  });
+  if(arch.length){
+    const rows = arch.slice(0, 120).map(function(a){
+      return '<tr><td>'+esc(a.address)+'</td><td class="num">'+fmtQty(a.qty)+'</td><td class="mono small">'+esc(a.code||'—')+'</td>' +
+        '<td style="word-break:break-word">'+esc(a.name||'')+'</td><td>'+esc(a.revision||'')+'</td></tr>';
+    }).join('');
+    add('archive', 'Архив', arch.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>Адрес</th><th class="num">Кол-во</th><th>Код</th><th>Наименование</th><th>Ревизия</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
+  }
+
+  // 9. Основные средства
+  const assets = (db.assets || []).filter(function(a){
+    return searchMatch(tokens, [a.id, a.plmId, a.name, a.desc, a.source, a.team, a.address, a.comment, a.user]);
+  });
+  if(assets.length){
+    const rows = assets.slice(0, 120).map(function(a){
+      return '<tr><td class="nowrap">'+esc(fmtDate(a.date))+'</td><td class="nowrap">'+esc(a.id || '—')+'</td>' +
+        '<td><span class="mono small">'+esc(a.plmId || '')+'</span><div style="word-break:break-word">'+esc(a.name || a.desc || '—')+'</div></td>' +
+        '<td class="num">'+fmtQty(a.qty)+'</td><td>'+esc(a.source||'')+(a.team?'<div class="small muted">'+esc(a.team)+'</div>':'')+'</td>' +
+        '<td class="small">'+esc(assetStatus(a))+'</td></tr>';
+    }).join('');
+    add('assets', 'Основные средства', assets.length,
+      '<div class="table-wrap"><table class="tbl"><thead><tr><th>Дата</th><th>#ID</th><th>PLM ID / наименование</th><th class="num">Кол-во</th><th>Источник</th><th>Статус</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
+  }
+
+  res.total = res.categories.reduce(function(s,c){ return s + c.count; }, 0);
+  return res;
+}
+
+function renderSearchPage(){
+  const q = app.ui.globalSearch || '';
+  let h = '<div class="card"><div class="card-title"><span>🔍 Поиск по всем данным</span>' +
+    '<span class="small muted">номенклатура, адрес, команда, инициатор, #ID закупки</span></div>' +
+    '<input class="input search-input" id="global-search" aria-label="Поиск" autocomplete="off" placeholder="Введите запрос: PLM ID, наименование, адрес, команда, инициатор, #ID…" value="'+esc(q)+'">' +
+    '<div class="small muted mt8">Нажмите Enter или подождите — покажем разбивку по категориям.</div></div>';
+  h += '<div id="search-results">' + searchResultsHtml(q) + '</div>';
+  return h;
+}
+
+function searchResultsHtml(query){
+  const q = str(query).trim();
+  if(!q) return '<div class="card"><div class="empty"><div class="empty-title">Введите запрос</div><div>Например: адрес «S2-D-1-01», команда «Body», инициатор «Иванов», #ID «11839» или PLM ID.</div></div></div>';
+  const res = searchForEntity(q);
+  if(!res.categories.length){
+    return '<div class="card"><div class="empty"><div class="empty-title">Ничего не найдено</div><div>По запросу «'+esc(res.query)+'» данных нет.</div></div></div>';
+  }
+  let out = '<div class="card"><div class="card-title"><span>Найдено: '+res.total+'</span><span class="small muted">по запросу «'+esc(res.query)+'»</span></div></div>';
+  res.categories.forEach(function(cat){
+    out += '<details class="card search-page search-cat"><summary class="search-cat-title"><span>'+esc(cat.title)+'</span><span class="badge">'+cat.count+'</span>' +
+      (cat.hint ? '<span class="small muted">'+esc(cat.hint)+'</span>' : '') + '</summary>' +
+      '<div class="search-cat-body">' + cat.html + '</div></details>';
+  });
+  return out;
+}
+
+function renderSearchResultsOnly(){
+  const box = el('search-results');
+  if(!box) return;
+  box.innerHTML = searchResultsHtml(app.ui.globalSearch);
+  enhanceMobileTables();
 }
 
 /* ============ ОСНОВНЫЕ СРЕДСТВА ============ */
@@ -2781,9 +3070,9 @@ function journalDetails(j){
     qty = qty || qtyFmt(vals[3]);
     address = address || str(vals[4] || '');
   } else if(type === 'receipt_crossdock_update'){
-    action = action || 'Кросс-докинг';
+    action = action || (num(after.qty) <= 0 && after.deleted ? 'Удаление из команды' : 'Кросс-докинг');
     position = str(after.description || before.description || '') || position || ('#' + str(after.id || before.id || ''));
-    qty = qty || qtyFmt(after.qty !== undefined ? after.qty : before.qty);
+    qty = qty || qtyFmt(after.deleted ? before.qty : (after.qty !== undefined ? after.qty : before.qty));
     address = address || str(after.team || after.values && after.values[4] || '');
   } else if(type === 'archive_rows_address'){
     action = action || 'Перенос адреса в архиве';
@@ -3349,6 +3638,24 @@ function openCrossdockModal(receiptId){
       });
     }
   });
+}
+
+function setCrossdockQty(row, value){
+  const c = (app.db.crossdock || []).filter(function(x){ return Number(x.row) === Number(row); })[0];
+  if(!c){ toast('Строка «В команду» не найдена', 'error'); return; }
+  const oldQty = num(c.qty);
+  let newQty = num(value);
+  if(newQty < 0) newQty = 0;
+  if(Math.abs(newQty - oldQty) < 1e-9){ return; }
+  const op = {
+    id:newOpId(), type:'receipt_crossdock_update', row:Number(c.row), receiptId:str(c.id), crossdockId:str(c.id),
+    description:str(c.description), qty:newQty, beforeQty:oldQty,
+    comment:newQty === 0
+      ? 'Удаление кросс-докинга #' + c.id + ' из «В команду»'
+      : 'Изменено количество кросс-докинга #' + c.id + ': ' + fmtQty(oldQty) + ' → ' + fmtQty(newQty)
+  };
+  if(enqueueOps([op])) toast(newQty === 0 ? 'Строка будет удалена из «В команду» (ожидает синхронизации)' : 'Количество изменено (ожидает синхронизации)', 'ok');
+  else renderReceiptsResultsOnly();
 }
 
 function openAllocationModal(row){
@@ -3996,6 +4303,24 @@ function bindPageEvents(){
       if(app.page === 'assets'){ renderAssetsResultsOnly(); return; }
     });
   };
+  if(app.page === 'search'){
+    const inp = el('global-search');
+    if(inp){
+      let timer = null;
+      inp.addEventListener('input', function(){
+        app.ui.globalSearch = inp.value;
+        if(timer) clearTimeout(timer);
+        timer = setTimeout(function(){ renderSearchResultsOnly(); }, 250);
+      });
+      inp.addEventListener('keydown', function(e){
+        if(e.key === 'Enter'){
+          e.preventDefault();
+          app.ui.globalSearch = inp.value;
+          renderSearchResultsOnly();
+        }
+      });
+    }
+  }
   if(app.page === 'shipment') bindSearch('shipment-search', 'shipmentSearch');
   if(app.page === 'receipts') bindSearch('receipt-search', 'receiptSearch');
   if(app.page === 'placements') bindSearch('placement-search', 'placementSearch');
@@ -4252,9 +4577,17 @@ function opSummary(op){
     return 'Кросс-докинг: ' + (d ? '«'+d+'» · ' : '') + '#' + op.receiptId + ' · ' + fmtQty(op.qty) + ' шт.';
   }
   if(op.type === 'receipt_crossdock_update'){
-    const c = (db.crossdock||[]).filter(function(x){ return Number(x.row) === Number(op.row); })[0];
-    const d = c ? str(c.description) : '';
-    return 'Изменение кросс-докинга: ' + (d ? '«'+d+'» · ' : '') + '#' + str((c && c.id) || op.receiptId) + ' · ' + fmtQty(op.qty) + ' шт.';
+    const wantedId = str(op.crossdockId || op.receiptId);
+    const byRow = (db.crossdock||[]).filter(function(x){ return Number(x.row) === Number(op.row); })[0];
+    const byId = wantedId ? (db.crossdock||[]).filter(function(x){ return str(x.id) === wantedId; })[0] : null;
+    const current = (byRow && (!wantedId || str(byRow.id) === wantedId)) ? byRow : byId;
+    const receipt = wantedId ? (db.receipts||[]).filter(function(x){ return str(x.receiptId) === wantedId; })[0] : null;
+    const d = str(op.description || (current && current.description) || (receipt && receipt.description) || '');
+    const itemId = wantedId || str((byRow && byRow.id) || '');
+    const label = '«'+(d || '—')+'» · #' + (itemId || '—');
+    if(num(op.qty) <= 0) return 'Удаление из команды: ' + label;
+    const oldQty = op.beforeQty !== undefined ? op.beforeQty : (current && current.qty);
+    return 'Изменение количества в команде: ' + label + ' · ' + fmtQty(oldQty) + ' → ' + fmtQty(op.qty) + ' шт.';
   }
   if(op.type === 'move_add'){
     const label = itemLabel(op.code, op.name);
@@ -4677,6 +5010,10 @@ function bindGlobalEvents(){
     if(t && t.matches && t.matches('input[type=number]') && (e.key === 'ArrowUp' || e.key === 'ArrowDown')){
       e.preventDefault();
     }
+  });
+  document.addEventListener('change', function(e){
+    const inp = e.target.closest && e.target.closest('[data-crossdock-qty]');
+    if(inp) setCrossdockQty(Number(inp.dataset.row), inp.value);
   });
   document.addEventListener('click', function(e){
     if(e.target.classList && e.target.classList.contains('modal-backdrop')){ closeModal(); return; }

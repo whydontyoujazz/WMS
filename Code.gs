@@ -599,7 +599,9 @@ function notifyTeamRow_(ss, row, suppliedVals) {
     team ? 'Команда: ' + tgEscape_(team) : '',
     comment ? 'Комментарий: ' + tgEscape_(comment) : ''
   ].filter(Boolean).join('\n');
-  return tgEnqueueMessage_(initiator, lines, markerKey, hash);
+  const sent = tgNotifyInitiator_(initiator, lines, {initiatorTelegram: tgGetInitiatorMapCached_(book)});
+  if (sent) props.setProperty(markerKey, hash);
+  return sent;
 }
 
 function notifyTeamFromJournal_(ss, journalRows) {
@@ -644,146 +646,6 @@ function tgGetInitiatorMapCached_(ss) {
 
 function clearTelegramInitiatorCache() {
   try { CacheService.getScriptCache().remove('REF_INITIATOR_TELEGRAM_MAP'); } catch (e) {}
-}
-
-const TG_QUEUE_PROP = 'TELEGRAM_OUTBOX';
-const TG_QUEUE_MAX = 200;
-
-function tgLoadOutbox_() {
-  try {
-    const raw = PropertiesService.getScriptProperties().getProperty(TG_QUEUE_PROP) || '[]';
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-function tgSaveOutbox_(arr) {
-  try {
-    PropertiesService.getScriptProperties().setProperty(TG_QUEUE_PROP, JSON.stringify(Array.isArray(arr) ? arr : []));
-  } catch (e) {}
-}
-
-function tgEnqueueMessage_(initiator, text, markerKey, markerHash) {
-  if (!tgGetToken_()) return false;
-  const name = String(initiator || '').trim();
-  const body = String(text || '');
-  if (!name || !body) return false;
-  const props = PropertiesService.getScriptProperties();
-  if (markerKey && markerHash && props.getProperty(markerKey) === markerHash) return false;
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) {
-    Logger.log('Telegram queue lock timeout');
-    return false;
-  }
-  try {
-    const queue = tgLoadOutbox_();
-    if (markerKey && markerHash) {
-      if (queue.some(function(j) { return j && j.markerKey === markerKey && j.markerHash === markerHash; })) return true;
-    }
-    queue.push({
-      id: 'tg-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
-      initiator: name,
-      text: body,
-      markerKey: markerKey || '',
-      markerHash: markerHash || '',
-      attempts: 0,
-      createdAt: nowIso_()
-    });
-    if (queue.length > TG_QUEUE_MAX) queue.splice(0, queue.length - TG_QUEUE_MAX);
-    tgSaveOutbox_(queue);
-    return true;
-  } finally {
-    try { lock.releaseLock(); } catch (e) {}
-  }
-}
-
-function tgSendQueuedJob_(job) {
-  const name = String(job && job.initiator || '').trim();
-  if (!name) return {ok: false, permanent: true};
-  const tables = {initiatorTelegram: tgGetInitiatorMapCached_(ss_())};
-  const ids = tgChatIdsForInitiator_(name, tables);
-  if (!ids.length) {
-    Logger.log('Telegram: не найден chat_id для инициатора «' + name + '»');
-    return {ok: false, permanent: true};
-  }
-  let sent = false;
-  ids.forEach(function(id) {
-    if (tgSendMessage_(id, job.text)) sent = true;
-    else Logger.log('Telegram: ошибка отправки инициатору «' + name + '» chat_id=' + id);
-  });
-  return {ok: sent, permanent: false};
-}
-
-/** Отправить накопленные Telegram-уведомления. Запускается триггером раз в минуту. */
-function flushTelegramQueue() {
-  if (!tgGetToken_()) return;
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) return;
-  let jobs = [];
-  try {
-    jobs = tgLoadOutbox_();
-    if (!jobs.length) return;
-    tgSaveOutbox_([]);
-  } finally {
-    try { lock.releaseLock(); } catch (e) {}
-  }
-  const retry = [];
-  const props = PropertiesService.getScriptProperties();
-  jobs.forEach(function(job) {
-    let res;
-    try {
-      res = tgSendQueuedJob_(job);
-    } catch (e) {
-      Logger.log('Telegram queue send error: ' + e);
-      res = {ok: false, permanent: false};
-    }
-    if (res.ok) {
-      if (job.markerKey && job.markerHash) {
-        try { props.setProperty(job.markerKey, job.markerHash); } catch (e) {}
-      }
-      return;
-    }
-    if (!res.permanent && (num_(job.attempts) || 0) < 2) {
-      job.attempts = (num_(job.attempts) || 0) + 1;
-      retry.push(job);
-    }
-  });
-  if (retry.length) {
-    const lock2 = LockService.getScriptLock();
-    if (lock2.tryLock(10000)) {
-      try {
-        const current = tgLoadOutbox_();
-        tgSaveOutbox_(current.concat(retry).slice(-TG_QUEUE_MAX));
-      } finally {
-        try { lock2.releaseLock(); } catch (e) {}
-      }
-    }
-  }
-}
-
-/** Совместимость со старым триггером: теперь опрашивает не Telegram, а очередь отправки. */
-function pollTelegramUpdates() {
-  flushTelegramQueue();
-}
-
-/** Создать/обновить триггер отправки очереди Telegram раз в минуту. */
-function installTelegramQueueTrigger() {
-  ScriptApp.getProjectTriggers().forEach(function(t) {
-    const fn = t.getHandlerFunction();
-    if (fn === 'pollTelegramUpdates' || fn === 'flushTelegramQueue') ScriptApp.deleteTrigger(t);
-  });
-  const tr = ScriptApp.newTrigger('flushTelegramQueue')
-    .timeBased()
-    .everyMinutes(1)
-    .create();
-  Logger.log('Telegram queue trigger установлен: ' + tr.getUniqueId());
-}
-
-/** Старое имя функции установки триггера. */
-function installTelegramPollingTrigger() {
-  installTelegramQueueTrigger();
 }
 
 function tgLoadReadyRequestsMap_() {
@@ -849,6 +711,7 @@ function checkRequestStatusNotifications(ssArg) {
   const newJson = JSON.stringify(newMap);
   if (oldMap === null || oldJson !== newJson) tgSaveReadyRequestsMap_(newMap);
   if (oldMap === null || !jobs.length) return;
+  const tables = {initiatorTelegram: tgGetInitiatorMapCached_(ss)};
   jobs.forEach(function(job) {
     const rowVals = job.vals;
     const id = String(rowVals[0] || '').trim();
@@ -864,7 +727,7 @@ function checkRequestStatusNotifications(ssArg) {
       team ? 'Команда: ' + tgEscape_(team) : ''
     ].filter(Boolean).join('\n');
     try {
-      tgEnqueueMessage_(job.initiator, lines, '', '');
+      tgNotifyInitiator_(job.initiator, lines, tables);
     } catch (err) {
       Logger.log('Telegram request notify error: ' + err);
     }
@@ -1645,10 +1508,10 @@ function journalDetailsFromOp_(op, before, after) {
     qty = qtyText(f.fact !== undefined ? f.fact : bf.fact);
     address = text(f.address !== undefined ? f.address : bf.address);
   } else if (type === 'receipt_crossdock' || type === 'receipt_crossdock_update') {
-    action = 'Кросс-докинг';
+    action = type === 'receipt_crossdock_update' && after && after.deleted ? 'Удаление из команды' : 'Кросс-докинг';
     const desc = text(op.description) || text(after && after.description) || text(after && after.values && after.values[2]);
     position = desc || ('#' + text(op.receiptId || (after && after.id)));
-    qty = qtyText(op.qty);
+    qty = qtyText(type === 'receipt_crossdock_update' && after && after.deleted ? (before && before.qty) : op.qty);
   } else if (type === 'move_add') {
     action = 'Перемещение';
     position = text(op.name || op.code);
@@ -1859,6 +1722,25 @@ function validateOps_(tables, ops) {
           initiator: r.initiator,
           comment: String(op.comment || '').trim()
         });
+      } else if (op.type === 'receipt_crossdock_update') {
+        const rowNo = Number(op.row);
+        const idx = sim.crossdock.findIndex(function(x) { return Number(x.row) === rowNo; });
+        if (idx === -1) { errors.push(label + ': строка «В команду» не найдена'); continue; }
+        const c = sim.crossdock[idx];
+        if (op.receiptId && str_(c.id) !== str_(op.receiptId)) {
+          errors.push(label + ': строка «В команду» не соответствует поступлению');
+          continue;
+        }
+        const qty = num_(op.qty);
+        if (qty < 0) { errors.push(label + ': количество не может быть отрицательным'); continue; }
+        if (qty === 0) {
+          sim.crossdock.splice(idx, 1);
+          for (let ci = 0; ci < sim.crossdock.length; ci++) {
+            if (Number(sim.crossdock[ci].row) > rowNo) sim.crossdock[ci].row = Number(sim.crossdock[ci].row) - 1;
+          }
+        } else {
+          c.qty = qty;
+        }
       } else if (op.type === 'move_add') {
         const from = String(op.from || '').trim();
         const to = String(op.to || '').trim();
@@ -1990,7 +1872,7 @@ function applyOps_(ss, ops, tables, user, batchId) {
   }
   for (let oi = 0; oi < ops.length; oi++) {
     const op = ops[oi] || {};
-    const before = {};
+    let before = {};
     let after = {};
     let target = '';
     let comment = op.comment || '';
@@ -2086,6 +1968,40 @@ function applyOps_(ss, ops, tables, user, batchId) {
       target = 'В команду!' + start;
       after = {sheet: SH.TEAM, row: start, values: [dateStr, r.receiptId, r.description, num_(op.qty), r.team, r.initiator, String(op.comment || '').trim()]};
       if (!comment) comment = 'Кросс-докинг #' + r.receiptId + ': ' + num_(op.qty) + ' шт. → ' + r.team;
+    } else if (op.type === 'receipt_crossdock_update') {
+      const sh = ensureTeamSheet_(ss);
+      const rowNo = Number(op.row);
+      const idx = tables.crossdock.findIndex(function(x) { return Number(x.row) === rowNo; });
+      if (idx === -1) throw new Error('Строка «В команду» ' + rowNo + ' не найдена');
+      const teamRow = tables.crossdock[idx];
+      if (op.receiptId && str_(teamRow.id) !== str_(op.receiptId)) {
+        throw new Error('Строка «В команду» не соответствует поступлению');
+      }
+      const newQty = num_(op.qty);
+      if (newQty < 0) throw new Error('Количество не может быть отрицательным');
+      const oldQty = num_(teamRow.qty);
+      const rowValues = [
+        teamRow.date ? dateStrToDate_(teamRow.date) : '',
+        str_(teamRow.id), str_(teamRow.description), oldQty,
+        str_(teamRow.team), str_(teamRow.initiator), str_(teamRow.comment)
+      ];
+      target = 'В команду!' + rowNo;
+      before = {sheet: SH.TEAM, row: rowNo, qty: oldQty, id: str_(teamRow.id), description: str_(teamRow.description), values: rowValues};
+      if (newQty === 0) {
+        sh.deleteRow(rowNo);
+        tables.crossdock.splice(idx, 1);
+        for (let ci = 0; ci < tables.crossdock.length; ci++) {
+          if (Number(tables.crossdock[ci].row) > rowNo) tables.crossdock[ci].row = Number(tables.crossdock[ci].row) - 1;
+        }
+        if (lastRows.team != null && lastRows.team >= rowNo) lastRows.team = Math.max(1, lastRows.team - 1);
+        after = {sheet: SH.TEAM, row: rowNo, qty: 0, deleted: true, id: str_(teamRow.id), description: str_(teamRow.description)};
+        if (!comment) comment = 'Удалён кросс-докинг #' + teamRow.id + ' из «В команду»';
+      } else {
+        sh.getRange(rowNo, 4).setValue(newQty);
+        teamRow.qty = newQty;
+        after = {sheet: SH.TEAM, row: rowNo, qty: newQty, id: str_(teamRow.id), description: str_(teamRow.description), values: [teamRow.date, teamRow.id, teamRow.description, newQty, teamRow.team, teamRow.initiator, teamRow.comment]};
+        if (!comment) comment = 'Изменено количество кросс-докинга #' + teamRow.id + ': ' + oldQty + ' → ' + newQty;
+      }
     } else if (op.type === 'move_add') {
       const sh = sheet_(SH.MOVE);
       if (!sh) throw new Error('Лист «Перемещение» не найден');
@@ -2560,6 +2476,13 @@ function reverseJournalEntry_(ss, entry, curUser) {
   if (type === 'receipt_crossdock_update') {
     const s = sh(SH.TEAM);
     const row = Number(after.row || before.row || 0);
+    if (row && after.deleted) {
+      const vals = Array.isArray(before.values) ? before.values.slice() : [];
+      if (vals.length) vals[0] = dateStrToDate_(vals[0]);
+      s.insertRowBefore(row);
+      if (vals.length) s.getRange(row, 1, 1, Math.min(7, vals.length)).setValues([vals.slice(0, 7)]);
+      return {summary: 'Восстановлена строка «В команду» ' + row + ': #' + (before.id || '')};
+    }
     if (row) s.getRange(row, 4).setValue(num_(before.qty));
     return {summary: 'Восстановлено количество «В команду» строка ' + row + ': ' + num_(before.qty)};
   }
@@ -2873,7 +2796,8 @@ function onRequestEdit(e) {
 function installRequestDateTrigger() {
   try {
     ScriptApp.getProjectTriggers().forEach(function(t) {
-      if (t.getHandlerFunction() === 'onRequestEdit') ScriptApp.deleteTrigger(t);
+      const fn = t.getHandlerFunction();
+      if (fn === 'onRequestEdit' || fn === 'flushTelegramQueue' || fn === 'pollTelegramUpdates') ScriptApp.deleteTrigger(t);
     });
     const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     clearTelegramInitiatorCache();
