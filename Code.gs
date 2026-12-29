@@ -1323,17 +1323,6 @@ function buildClientState_(tables, wms) {
   };
 }
 
-function readAllState_(options) {
-  options = options || {};
-  const ss = ss_();
-  const tables = readAllTables_({includeStock: !!options.includeStock});
-  const wms = readWmsState_();
-  const state = buildClientState_(tables, wms);
-  if (options.includeStock) state.stock = tables.stock;
-  if (options.includeJournal) state.journal = journalForClient_(readJournalRaw_(ss, 600));
-  return state;
-}
-
 /* ============================ BOM ============================ */
 
 function resolveBomNodeIndex_(bom, rawNode) {
@@ -1854,7 +1843,7 @@ function validateOps_(tables, ops) {
 
 /* ============================ ОПЕРАЦИИ: ПРИМЕНЕНИЕ ============================ */
 
-function applyOps_(ss, ops, tables, user, batchId) {
+function applyOps_(ss, ops, tables, user, batchId, journalRowsOut) {
   const journalRows = [];
   let appliedCount = 0;
   const lastRows = {};
@@ -2178,10 +2167,32 @@ function applyOps_(ss, ops, tables, user, batchId) {
     after = Object.assign({}, after || {}, {
       details: journalDetailsFromOp_(op, before, after)
     });
-    journalRows.push(journalEntry_(user, batchId, op.type, target, before, after, 'applied', comment));
+    const journalRow = journalEntry_(user, batchId, op.type, target, before, after, 'applied', comment);
+    journalRows.push(journalRow);
+    if (journalRowsOut && journalRowsOut !== journalRows) journalRowsOut.push(journalRow);
     appliedCount++;
   }
   return {journalRows: journalRows, appliedCount: appliedCount};
+}
+
+/* Компенсация уже применённых операций пакета при ошибке до фиксации версии и журнала */
+function reverseAppliedJournalRows_(ss, rows, user) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!Array.isArray(row) || row.length < 7) continue;
+    const entry = {
+      type: String(row[3] || ''),
+      target: String(row[4] || ''),
+      beforeRaw: String(row[5] == null ? '' : row[5]),
+      afterRaw: String(row[6] == null ? '' : row[6])
+    };
+    try {
+      reverseJournalEntry_(ss, entry, user);
+    } catch (e) {
+      Logger.log('sync compensation error for ' + entry.type + ': ' + (e && e.message ? e.message : e));
+    }
+  }
+  try { SpreadsheetApp.flush(); } catch (e) {}
 }
 
 /* ============================ АВТОПЕРЕНОС КРОСС-ДОКИНГА ============================ */
@@ -2311,9 +2322,13 @@ function opsAffectRequestStatus_(ops, migrated) {
 function syncAction_(payload) {
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(30000)) return {ok: false, error: 'Не удалось получить блокировку. Попробуйте ещё раз.'};
+  let journalRows = [];
+  let txSs = null;
+  let txUser = 'Пользователь';
   try {
     payload = payload || {};
     const ss = ss_();
+    txSs = ss;
     const wms = readWmsState_();
     const currentVersion = wms.version;
     const baseVersion = Number(payload.baseVersion || 0);
@@ -2331,6 +2346,7 @@ function syncAction_(payload) {
     }
     let user = String(payload.user || '').trim().slice(0, 80);
     if (!user || user === 'Пользователь') { const u = getActiveUserInfo_(); user = (u && (u.display || u.email)) || 'Пользователь'; }
+    txUser = user;
     const ops = Array.isArray(payload.ops) ? payload.ops : [];
     const tempAddresses = Array.isArray(payload.tempAddresses) ? payload.tempAddresses : (wms.tempAddresses || []);
     const crossdockMigrated = !!wms.crossdockMigrated;
@@ -2346,7 +2362,6 @@ function syncAction_(payload) {
     // Автоперенос старого кросс-докинга выполняется один раз
     const newVersion = currentVersion + 1;
     const batchId = 'v' + newVersion + '-sync-' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd-HHmmss') + '-' + Math.random().toString(36).slice(2, 7);
-    const journalRows = [];
     let migrated = 0;
     if (!crossdockMigrated) {
       const mig = migrateCrossdock_(ss, user, batchId);
@@ -2360,8 +2375,7 @@ function syncAction_(payload) {
     if (!ops.length && !migrated) {
       return {ok: true, state: currentState(), version: currentVersion, applied: 0, message: 'Нет изменений для синхронизации'};
     }
-    const applied = applyOps_(ss, ops, tables, user, batchId);
-    Array.prototype.push.apply(journalRows, applied.journalRows);
+    const applied = applyOps_(ss, ops, tables, user, batchId, journalRows);
     appendJournalRows_(ss, journalRows);
     SpreadsheetApp.flush();
     const full = buildClientState_(tables, {
@@ -2391,6 +2405,7 @@ function syncAction_(payload) {
       message: 'Синхронизировано операций: ' + applied.appliedCount + (migrated ? ', перенесено строк кросс-докинга: ' + migrated : '')
     };
   } catch (e) {
+    if (txSs && journalRows.length) reverseAppliedJournalRows_(txSs, journalRows, txUser);
     return {ok: false, error: String(e && e.message ? e.message : e)};
   } finally {
     try { lock.releaseLock(); } catch (e) {}

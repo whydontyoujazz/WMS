@@ -343,6 +343,16 @@ function fmtDate(s){
   if(m) return m[3]+'.'+m[2]+'.'+m[1];
   return String(s);
 }
+function dateSortValue(v){
+  const s=str(v).trim();
+  if(!s) return 0;
+  let m=/^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if(m) return Number(m[1])*10000 + Number(m[2])*100 + Number(m[3]);
+  m=/^(\d{1,2})[.\/](\d{1,2})[.\/](\d{4})/.exec(s);
+  if(m) return Number(m[3])*10000 + Number(m[2])*100 + Number(m[1]);
+  const t=Date.parse(s);
+  return isNaN(t) ? 0 : t;
+}
 function fmtDateTime(s){ return s ? String(s).replace('T',' ').slice(0,16) : ''; }
 function clone(o){ return JSON.parse(JSON.stringify(o)); }
 function uniq(arr){ const out=[], seen={}; (arr||[]).forEach(function(x){ const k=norm(x); if(x && !seen[k]){seen[k]=1;out.push(x);} }); return out; }
@@ -809,9 +819,6 @@ function availabilityForPartIn(db, address, partKey){
   });
   return {qty:qty, unlimited:unlimited};
 }
-function availabilityForPart(address, partKey){
-  return availabilityForPartIn(app.db, address, partKey);
-}
 function availabilityForExactItemIn(db, address, plmId, name){
   const a = norm(address), plm = norm(plmId), nm = norm(name);
   let qty = 0, unlimited = false;
@@ -930,6 +937,31 @@ function validateManualPickLines(db, lines){
 }
 
 /* ============ Автодополнение ============ */
+const activePopups = [];
+function addActivePopup(el, close){
+  const entry = {el:el, close:close, active:true};
+  activePopups.push(entry);
+  return entry;
+}
+function removeActivePopup(entry){
+  if(!entry) return;
+  entry.active = false;
+  const i = activePopups.indexOf(entry);
+  if(i !== -1) activePopups.splice(i, 1);
+}
+function closeActivePopupsOutside(target){
+  activePopups.slice().forEach(function(entry){
+    if(!entry.active) return;
+    if(entry.el && entry.el.isConnected === false){ removeActivePopup(entry); return; }
+    if(entry.el && entry.el.contains(target)) return;
+    try{ entry.close(); }catch(e){}
+  });
+}
+function pruneActivePopups(){
+  activePopups.slice().forEach(function(entry){
+    if(!entry.active || !entry.el || entry.el.isConnected === false) removeActivePopup(entry);
+  });
+}
 function attachCombo(inputEl, getOptions, opts){
   if(!inputEl) return null;
   opts = opts || {};
@@ -1027,9 +1059,14 @@ function attachCombo(inputEl, getOptions, opts){
     e.preventDefault();
     choose(currentOptions[Number(opt.dataset.i)]);
   });
-  const onDocClick = function(e){ if(!wrap.contains(e.target)) close(); };
-  document.addEventListener('click', onDocClick);
-  return {close:close, destroy:function(){ document.removeEventListener('click', onDocClick); if(menu.parentNode) menu.parentNode.removeChild(menu); }};
+  let popupEntry = null;
+  function destroy(){
+    close();
+    removeActivePopup(popupEntry);
+    if(menu.parentNode) menu.parentNode.removeChild(menu);
+  }
+  popupEntry = addActivePopup(wrap, close);
+  return {close:close, destroy:destroy};
 }
 
 function codeOptions(){
@@ -1138,14 +1175,6 @@ function receiptProcessedMap(db){
   (db.crossdock || []).forEach(function(c){ const id = str(c.id); if(id) map[id] = (map[id] || 0) + num(c.qty); });
   return map;
 }
-function crossdockMaxQty(c, db){
-  db = db || app.db || {};
-  const r = (db.receipts || []).filter(function(x){ return str(x.receiptId) === str(c && c.id); })[0];
-  if(!r) return num(c && c.qty);
-  const processed = receiptProcessed(c.id, db);
-  return Math.max(num(c.qty), num(r.qty) - (processed - num(c.qty)));
-}
-
 /* ============ Локальное применение операций ============ */
 function normPlacementLines(lines, receiptId){
   return (Array.isArray(lines) ? lines : []).map(function(l){
@@ -1417,10 +1446,27 @@ function savePending(){
       t === 'picking_update' || t === 'picking_header_complete' || t === 'picking_manual_add' ||
       t === 'archive_rows_address' || t === 'receipt_crossdock' || t === 'receipt_crossdock_update';
   }
+function resolvePendingCrossdockOp(db, op){
+  if(!op || op.type !== 'receipt_crossdock_update') return op;
+  const wanted = str(op.crossdockId || op.receiptId);
+  if(!wanted) return op;
+  const list = (db && db.crossdock) || [];
+  const rowMatch = list.filter(function(x){ return Number(x.row) === Number(op.row); })[0];
+  if(rowMatch && str(rowMatch.id) === wanted) return op;
+  let matches = list.filter(function(x){ return str(x.id) === wanted; });
+  if(matches.length > 1 && op.description){
+    const d = norm(op.description);
+    const byDesc = matches.filter(function(x){ return norm(x.description) === d; });
+    if(byDesc.length) matches = byDesc;
+  }
+  if(matches.length === 1) op.row = Number(matches[0].row);
+  return op;
+}
 function applyPendingOps(db, ops){
   const applied = [], failed = [];
   for(let i=0;i<ops.length;i++){
     try{
+      resolvePendingCrossdockOp(db, ops[i]);
       validateLocalOp(db, ops[i]);
       applyLocalOp(db, ops[i], true);
       applied.push(ops[i]);
@@ -1477,13 +1523,6 @@ const PAGE_TITLES = {
 function remainingPickingCount(){
   if(!app.db) return 0;
   return app.db.picking.filter(function(p){ return p.part && p.req > 0 && p.fact < p.req; }).length;
-}
-function needReceiptsCount(){
-  if(!app.db) return 0;
-  const processed = receiptProcessedMap(app.db);
-  return app.db.receipts.filter(function(r){
-    return num(r.qty) - (processed[str(r.receiptId)] || 0) > 1e-9;
-  }).length;
 }
 function renderNav(){
   const items = [
@@ -1549,6 +1588,7 @@ function renderPage(){
   else if(app.page === 'journal') c.innerHTML = renderJournal();
   bindPageEvents();
   enhanceMobileTables();
+  pruneActivePopups();
 }
 function enhanceMobileTables(){
   if(!window.matchMedia || !window.matchMedia('(max-width:820px)').matches) return;
@@ -1997,7 +2037,7 @@ function renderWaveHtml(orderFilter){
   });
   const count = Object.keys(app.ui.selectedWave).length;
   h += '<div class="sticky-bar"><div><b>Выбрано: '+count+'</b><div class="small" style="color:#cbd5e1">Количество можно уменьшить для частичного изъятия</div></div>' +
-    '<button class="btn btn-primary btn-big" type="button" data-act="wave-transfer" '+(count?'':'disabled')+'>Перенести в отбор ('+count+')</button></div>';
+    '<button class="btn btn-primary btn-big" type="button" data-act="wave-transfer" '+(count?'':'disabled')+'>Отобрать ('+count+')</button></div>';
   return h;
 }
 function itemAddressChecklist(p){
@@ -2315,6 +2355,7 @@ function openModal(opts){
     '<div class="modal-body">'+(opts.body||'')+'</div>' +
     (opts.foot ? '<div class="modal-foot">'+opts.foot+'</div>' : '') +
     '</div></div>';
+  pruneActivePopups();
   if(opts.onMount) opts.onMount(root);
   const firstInput = root.querySelector('input:not([type=hidden]),select,textarea');
   if(firstInput) setTimeout(function(){ try{ firstInput.focus(); }catch(e){} }, 30);
@@ -2322,6 +2363,7 @@ function openModal(opts){
 function closeModal(){
   app.modal = null;
   el('modal-root').innerHTML = '';
+  pruneActivePopups();
 }
 function confirmModal(title, html, okLabel, onOk, okClass){
   openModal({
@@ -2373,7 +2415,9 @@ h += '<div class="kpi-row">' +
 function receiptsResultsHtml(){
   const all = receiptRowsForPlan();
   const need = all.filter(function(r){ return r.remaining > 1e-9; });
-  const teamRows = (app.db.crossdock || []).slice().sort(function(a,b){ return Number(a.row) - Number(b.row); });
+  const teamRows = (app.db.crossdock || []).slice().sort(function(a,b){
+    return (dateSortValue(b.date) - dateSortValue(a.date)) || (Number(a.row) - Number(b.row));
+  });
   const filter = app.ui.receiptFilter === 'done' ? 'done' : 'need';
   const q = norm(app.ui.receiptSearch);
 
@@ -2450,18 +2494,6 @@ function searchMatch(tokens, values){
     if(hay.indexOf(tokens[i]) === -1) return false;
   }
   return true;
-}
-
-function searchListState(){
-  const lk = app.lookups || {};
-  const byStockAddr = new Map();
-  (app.db.stock || []).forEach(function(s){
-    const a = norm(s.address);
-    if(!a) return;
-    let arr = byStockAddr.get(a); if(!arr){ arr = []; byStockAddr.set(a, arr); }
-    arr.push(s);
-  });
-  return {lookups:lk, stockByAddr:byStockAddr};
 }
 
 function receiptStatsForSearch(id){
@@ -3217,7 +3249,10 @@ function showChoiceMenu(inputEl, values, onPick){
   if(!inputEl) return;
   const wrap = inputEl.closest('.combo') || inputEl.parentElement;
   const old = wrap.querySelector('.combo-choice');
-  if(old) old.remove();
+  if(old){
+    if(typeof old.__closeChoice === 'function') old.__closeChoice();
+    else old.remove();
+  }
   if(!values || !values.length){ if(typeof onPick === 'function') onPick(''); return; }
   if(values.length === 1){ if(typeof onPick === 'function') onPick(values[0]); return; }
   const box = document.createElement('div');
@@ -3226,23 +3261,22 @@ function showChoiceMenu(inputEl, values, onPick){
   box.innerHTML = values.map(function(v){
     return '<div class="combo-opt" data-choice="' + esc(v) + '" role="option"><span class="combo-opt-label">' + esc(v) + '</span></div>';
   }).join('');
+  let popupEntry = null;
+  function closeChoice(){
+    removeActivePopup(popupEntry);
+    if(box.parentNode) box.remove();
+  }
+  box.__closeChoice = closeChoice;
   box.addEventListener('mousedown', function(e){ e.preventDefault(); });
   box.addEventListener('click', function(e){
     const opt = e.target.closest('[data-choice]'); if(!opt) return;
     e.preventDefault();
     const val = opt.getAttribute('data-choice');
-    box.remove();
+    closeChoice();
     if(typeof onPick === 'function') onPick(val);
   });
   wrap.appendChild(box);
-  setTimeout(function(){
-    const onDoc = function(ev){
-      if(wrap.contains(ev.target)) return;
-      box.remove();
-      document.removeEventListener('click', onDoc);
-    };
-    document.addEventListener('click', onDoc);
-  }, 0);
+  popupEntry = addActivePopup(wrap, closeChoice);
 }
 
 function setPlmByChoices(plmInput, codes, after){
@@ -4071,7 +4105,7 @@ function buildPickOp(row, allocations){
 function updateWaveSelectionUi(){
   const count = Object.keys(app.ui.selectedWave).length;
   const btn = document.querySelector('[data-act="wave-transfer"]');
-  if(btn){ btn.disabled = count === 0; btn.textContent = 'Перенести в отбор (' + count + ')'; }
+  if(btn){ btn.disabled = count === 0; btn.textContent = 'Отобрать (' + count + ')'; }
   document.querySelectorAll('.item-card').forEach(function(card){
     const cb = card.querySelector('[data-wave-check]');
     if(cb) card.classList.toggle('checked', !!cb.checked);
@@ -4451,7 +4485,6 @@ function handleAction(act, target){
   if(act === 'journal-rollback-batch'){
     confirmRollback({batchId:target.dataset.batch}); return;
   }
-  if(act === 'open-temp-list'){ /* reserved */ return; }
 }
 
 /* ============ СИНХРОНИЗАЦИЯ / КОНФЛИКТЫ / ОТКАТ ============ */
@@ -4801,7 +4834,12 @@ async function loadJournal(force){
     if(app.pendingConflict || serverVer !== app.baseVersion){
       if(app.pendingOps.length){
         app.journalLoading = false;
-        handleConflict(app.serverState, journalSinceVersion(journal, app.baseVersion), {});
+        let freshState = null;
+        try{
+          const fresh = await serverCall('bootstrap', {force: true});
+          if(fresh && fresh.ok && fresh.state) freshState = normalizeState(fresh.state);
+        }catch(e){ /* покажем конфликт по последнему известному состоянию */ }
+        handleConflict(freshState || app.serverState, journalSinceVersion(journal, app.baseVersion), {});
         return;
       }
     }
@@ -4890,6 +4928,7 @@ async function syncNow(opts){
     if(!res || !res.ok){
       setBusy(false);
       showErrorsModal(res || {error:'Ошибка синхронизации'});
+      refreshServer(true);
       return false;
     }
     const savedBom = (app.bomLoaded && app.serverState && app.serverState.bom) ? app.serverState.bom.slice() : null;
@@ -5016,6 +5055,7 @@ function bindGlobalEvents(){
     if(inp) setCrossdockQty(Number(inp.dataset.row), inp.value);
   });
   document.addEventListener('click', function(e){
+    closeActivePopupsOutside(e.target);
     if(e.target.classList && e.target.classList.contains('modal-backdrop')){ closeModal(); return; }
     const isMobile = window.matchMedia && window.matchMedia('(max-width:820px)').matches;
     const card = isMobile ? e.target.closest('.ship-card') : null;
